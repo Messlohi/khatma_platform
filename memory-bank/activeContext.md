@@ -2,7 +2,10 @@
 
 ## Current System State
 
-The Khatma Platform's web interface is operational for Quran Khatma management. Telegram integration remains in the codebase, but the user reports that Telegram is no longer working; do not rely on it for new reminder features.
+The Khatma Platform is web-only. The unused Telegram integration, webhook, and
+dependency were removed after Telegram proxy errors prevented WSGI import on
+PythonAnywhere. Production recovery still requires deploying the updated code
+and reloading the web app; no production changes were made locally.
 
 ## Active Development Areas
 
@@ -32,7 +35,7 @@ The system supports multiple independent Khatmas:
 
 **Authentication**:
 
-- Telegram-based (user IDs)
+- Existing user IDs and legacy database tables are preserved
 - Web-based (PIN system)
 
 **API**:
@@ -42,6 +45,9 @@ The system supports multiple independent Khatmas:
 
 ## Recent Changes
 
+- Removed import-time Telegram networking and the old webhook. Three isolated
+  startup/web regression tests pass without Telegram installed; deployment
+  guidance is in `techContext.md`.
 - Arabic text normalization implemented
 - Multi-tenant Khatma support added
 - Developer dashboard enhanced

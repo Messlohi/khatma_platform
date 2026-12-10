@@ -2,29 +2,16 @@ import os
 import re
 import sqlite3
 import datetime
-import asyncio
-import logging
 import json
 import time
 import random
 from flask import Flask, request, render_template, jsonify, Response, send_file
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    filters
-)
-from telegram.request import HTTPXRequest
 
 # --- Configuration & Paths (Smart-Sync) ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.environ.get("KHATMA_DB") or os.path.join(BASE_DIR, "khatma.db")
-GLOBAL_GID = 1  # Unified Global ID for Bot and Web
+GLOBAL_GID = 1  # Legacy global group ID
 TOTAL_HIZBS = 60
-# Required for PythonAnywhere free tier, irrelevant locally
-PROXY_URL = "http://proxy.server:3128" if "PYTHONANYWHERE_DOMAIN" in os.environ else None
 
 
 def parse_name_list(raw):
@@ -82,24 +69,6 @@ def parse_participants(raw):
         participants.append((name, per))
     return participants
 
-
-# --- Messages (Arabic) ---
-MSG_WELCOME = (
-    "أهلاً بكم في بوت ختمة عائلة العلمي.\n\n"
-    "هذه ختمة جماعية نجعلها في ميزان **يمة** (فطوم العلمي) و **با** (إدريس العلمي) (رحمهما الله)، نرجو من الله أن يوصل ثوابها إليهما.\n\n"
-    "الأوامر المتاحة:\n"
-    "/join - اختيار حزب\n"
-    "/return - إرجاع حزب\n"
-    "/hizb - معرفة أحزابك\n"
-    "/done - تسجيل إتمام قراءة\n"
-    "/status - حالة الختمة\n"
-    "/reset - إعادة تعيين الختمة"
-)
-MSG_SELECT_HIZB = "مرحباً {name}. اختر الأحزاب التي تريد قراءتها:"
-MSG_HIZB_TAKEN = "تم اختيار الحزب {hizb} بنجاح ✅"
-MSG_RETURN_SELECT = "اختر الحزب الذي تريد إرجاعه:"
-MSG_DONE_SELECT = "اختر الحزب الذي أتممت قراءته:"
-MSG_KHATMA_COMPLETE = "🎉 **تم كمال الختمة بفضل الله** 🎉\n\nاللهم اجعل ثواب ما قرأناه نوراً على قبر والدينا."
 
 # --- Database Manager ---
 class DatabaseManager:
@@ -2480,153 +2449,9 @@ class DatabaseManager:
             conn.close()
 
 
-# --- Bot Handlers ---
+# --- Web Application ---
 db = DatabaseManager(DB_FILE)
-TOKEN = os.environ.get("BOT_TOKEN", "8587551117:AAHnsUgMSeqlYRMcRnu4JJkSjC3Lb8cRaGI")
-
-# Only initialize Telegram bot if token is provided
-if TOKEN:
-    req_kwargs = {"read_timeout": 60, "connect_timeout": 60}
-    if PROXY_URL:
-        req_kwargs["proxy_url"] = PROXY_URL
-    
-    try:
-        req_conf = HTTPXRequest(**req_kwargs)
-    except TypeError:
-        # Fallback: remove proxy_url if rejected (e.g., incompatible version)
-        if "proxy_url" in req_kwargs:
-            del req_kwargs["proxy_url"]
-        req_conf = HTTPXRequest(**req_kwargs)
-        print("⚠️ Warning: HTTPXRequest rejected proxy_url. Chat bot might not work on PA.")
-    application = ApplicationBuilder().token(TOKEN).request(req_conf).build()
-else:
-    application = None
-    print("⚠️  No BOT_TOKEN found - Telegram bot disabled (web-only mode)")
-
-async def start(u, c):
-    db.register_user(u.effective_user.id, u.effective_user.full_name, u.effective_user.username)
-    await u.message.reply_text(MSG_WELCOME, parse_mode="Markdown")
-
-async def join_khatma(u, c):
-    avail = db.get_available()
-    if not avail: return await u.message.reply_text("عذراً، لا توجد أحزاب متاحة.")
-    kb = []; row = []
-    for h in range(1, 61):
-        txt, cb = (str(h), f"assign_{h}") if h in avail else ("✖️", "ignore")
-        row.append(InlineKeyboardButton(txt, callback_data=cb))
-        if len(row) == 8: kb.append(row); row = []
-    if row: kb.append(row)
-    await u.message.reply_text(MSG_SELECT_HIZB.format(name=u.effective_user.full_name), reply_markup=InlineKeyboardMarkup(kb))
-
-async def callback_handler(u, c):
-    q = u.callback_query; await q.answer()
-    if q.data.startswith("assign_"):
-        h = int(q.data.split("_")[1])
-        # Force register user so /status can find their name
-        db.register_user(u.effective_user.id, u.effective_user.full_name, u.effective_user.username)
-        if db.assign_hizb(u.effective_user.id, h):
-            await c.bot.send_message(u.effective_chat.id, MSG_HIZB_TAKEN.format(hizb=h))
-            # Update keyboard
-            avail = db.get_available(); kb = []; row = []
-            for i in range(1, 61):
-                txt, d = (str(i), f"assign_{i}") if i in avail else ("✖️", "ignore")
-                row.append(InlineKeyboardButton(txt, callback_data=d))
-                if len(row) == 8: kb.append(row); row = []
-            if row: kb.append(row)
-            try: await q.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(kb))
-            except: pass
-    elif q.data.startswith("unassign_"):
-        h = int(q.data.split("_")[1])
-        if db.unassign_hizb(u.effective_user.id, h):
-            await q.edit_message_text(f"تم إرجاع الحزب {h} بنجاح.")
-    elif q.data == "done_all":
-        res = db.mark_all_done(u.effective_user.id)
-        if res == "completed":
-            await q.edit_message_text(MSG_KHATMA_COMPLETE, parse_mode="Markdown")
-            db.reset(group_id=u.effective_chat.id)
-        elif res:
-            await q.edit_message_text(f"تقبل الله منك، تم إتمام الأحزاب: {', '.join(str(x) for x in res)}")
-    elif q.data.startswith("done_"):
-        h = int(q.data.split("_")[1])
-        res = db.mark_done(u.effective_user.id, h)
-        if res == "completed":
-            await q.edit_message_text(MSG_KHATMA_COMPLETE, parse_mode="Markdown")
-            db.reset(group_id=u.effective_chat.id)
-        elif res:
-            await q.edit_message_text(f"تقبل الله منك، تم إتمام الحزب {h}.")
-    elif q.data == "confirm_reset":
-        db.reset(group_id=u.effective_chat.id); await q.edit_message_text("تمت إعادة تعيين الختمة بنجاح ✅")
-
-async def my_hizb(u, c):
-    h = db.get_user_assignments(u.effective_user.id)
-    await u.message.reply_text(f"أحزابك الحالية: {', '.join(str(x) for x in h)}" if h else "ليس لديك أحزاب محجوزة.")
-
-async def return_hizb(u, c):
-    h = db.get_user_assignments(u.effective_user.id)
-    if not h: return await u.message.reply_text("ليس لديك أحزاب لإرجاعها.")
-    kb = [[InlineKeyboardButton(f"إلغاء حجز حزب {x}", callback_data=f"unassign_{x}")] for x in h]
-    await u.message.reply_text(MSG_RETURN_SELECT, reply_markup=InlineKeyboardMarkup(kb))
-
-async def done_hizb(u, c):
-    h = db.get_user_assignments(u.effective_user.id)
-    if not h: return await u.message.reply_text("ليس لديك أحزاب مخصصة.")
-    kb = [[InlineKeyboardButton(f"إتمام حزب {x}", callback_data=f"done_{x}")] for x in h]
-    if len(h) > 1: kb.append([InlineKeyboardButton("✅ إتمام الكل", callback_data="done_all")])
-    await u.message.reply_text(MSG_DONE_SELECT, reply_markup=InlineKeyboardMarkup(kb))
-
-async def status(u, c):
-    comp, act, ass = db.get_status()
-    msg = f"📊 المكتملة: {comp} | ⏳ قيد القراءة: {act}\n📌 متبقي: {60-comp-act}\n👤 القراء:\n"
-    for n, x in ass.items(): msg += f"• {n}: {', '.join(str(i) for i in x)}\n"
-    await u.message.reply_text(msg if ass else "لا يوجد قراء حالياً.")
-
-async def reset(u, c):
-    member = await c.bot.get_chat_member(u.effective_chat.id, u.effective_user.id)
-    if member.status not in ['administrator', 'creator']: return await u.message.reply_text("عذراً، للمشرفين فقط.")
-    kb = [[InlineKeyboardButton("نعم، متأكد ✅", callback_data="confirm_reset")], [InlineKeyboardButton("لا، إلغاء ❌", callback_data="cancel_reset")]]
-    await u.message.reply_text("هل أنت متأكد من مسح جميع البيانات؟", reply_markup=InlineKeyboardMarkup(kb))
-
-async def set_deadline_cmd(u, c):
-    member = await c.bot.get_chat_member(u.effective_chat.id, u.effective_user.id)
-    if member.status not in ['administrator', 'creator']: return await u.message.reply_text("عذراً، للمشرفين فقط.")
-    
-    if not c.args:
-        curr = db.get_setting("deadline")
-        return await u.message.reply_text(f"الرجاء تحديد التاريخ. حالياً: `{curr}`\nمثال: `/deadline 2026-02-01`", parse_mode="Markdown")
-    
-    new_date = c.args[0]
-    # Simple validation YYYY-MM-DD
-    try:
-        datetime.datetime.strptime(new_date, "%Y-%m-%d")
-        db.set_setting("deadline", f"{new_date} 23:59")
-        await u.message.reply_text(f"تم تحديث موعد الختمة إلى: `{new_date}` ✅", parse_mode="Markdown")
-    except:
-        await u.message.reply_text("صيغة التاريخ غير صحيحة. استخدم: YYYY-MM-DD")
-
-async def keyword_handler(u, c):
-    t = (u.message.text or "").strip()
-    if any(k in t for k in ["ختمة", "بداية", "مساعدة"]): await start(u, c)
-    elif any(k in t for k in ["حجز", "اشتراك"]): await join_khatma(u, c)
-    elif any(k in t for k in ["تم", "خلصت"]): await done_hizb(u, c)
-    elif any(k in t for k in ["إرجاع", "أرجع"]): await return_hizb(u, c)
-    elif any(k in t for k in ["حزبي", "أحزابي"]): await my_hizb(u, c)
-    elif any(k in t for k in ["حالة", "وين وصلنا"]): await status(u, c)
-
-# --- Flask & Webhooks ---
 app = Flask(__name__)
-
-# Only register bot handlers if bot is initialized
-if application:
-    application.add_handler(CommandHandler(["start", "help"], start))
-    application.add_handler(CommandHandler("join", join_khatma))
-    application.add_handler(CommandHandler("return", return_hizb))
-    application.add_handler(CommandHandler("hizb", my_hizb))
-    application.add_handler(CommandHandler("done", done_hizb))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("reset", reset))
-    application.add_handler(CommandHandler("deadline", set_deadline_cmd))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, keyword_handler))
-    application.add_handler(CallbackQueryHandler(callback_handler))
 
 
 # --- Multi-Tenant API ---
@@ -3376,14 +3201,6 @@ def delete_khatma_user():
         import traceback; traceback.print_exc()
         return jsonify({"error": f"Delete Error: {str(e)}"}), 500
 
-@app.route(f"/{TOKEN}", methods=["POST"])
-def webhook():
-    async def process():
-        up = Update.de_json(request.get_json(force=True), application.bot)
-        await application.process_update(up)
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(process())
-    return "OK", 200
 
 @app.route("/")
 def homepage():
@@ -3692,11 +3509,6 @@ def api_return():
         print(f"Return Error: {e}")
         return jsonify({"error": str(e)}), 500
 
-
-# Only initialize bot on startup if it exists
-if application:
-    async def init_b(): await application.initialize(); await application.start()
-    loop = asyncio.get_event_loop(); loop.run_until_complete(init_b())
 
 @app.route("/api/download_card", methods=["POST"])
 def download_card():

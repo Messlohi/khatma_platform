@@ -51,6 +51,13 @@ All tasks completed:
 - Actions logged: 'reserved', 'returned', 'completed', 'uncompleted'
 - API endpoints to retrieve activity logs per khatma or globally
 
+### PythonAnywhere Startup Recovery
+
+- [x] Reproduced WSGI import failure with mocked Telegram proxy 503 and temporary SQLite.
+- [x] Removed unused Telegram integration and dependency at the user's request.
+- [x] Verified three isolated web-only regression tests and documented safe recovery.
+- Review: web creation, login, booking, and page serving work without Telegram or network access.
+
 ### Daily Rotation Khatmas
 
 - `mode='rotation'` with `hizbs_per_person`, `rotation_step`, `rotation_days`, `rotation_start_date`, `eod_time`
