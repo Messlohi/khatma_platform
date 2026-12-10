@@ -74,3 +74,4 @@
 - Added a share option for all users that prepares a WhatsApp-ready reminder with completed, remaining, and reserved Hizb counts, encouragement, and the Khatma link.
 - Localized the reminder option and message in Arabic, English, and French.
 - Automated scheduled delivery remains unimplemented: the user wants the existing WhatsApp group only and does not have Meta Business Platform set up; no admin-push fallback was selected.
+- Updated the shared reading reminder with encouraging wording and time remaining until the Khatma deadline, including imminent, overdue, unset, and invalid deadline states.

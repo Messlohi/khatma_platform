@@ -95,7 +95,8 @@ The system supports multiple independent Khatmas:
 ## Latest Reminder Feature
 
 - The share-options modal includes a reading reminder option for all users in `templates/khatma.html`.
-- It uses the current `/api/khatma` status payload to share completed, total incomplete, and currently reserved Hizb counts with the clean Khatma link.
+- It uses the current `/api/khatma` status payload to share completed and remaining Hizb counts, time until the deadline, and the clean Khatma link.
 - Reminder copy is available in Arabic, English, and French and uses the existing device share sheet; it does not send automatically or rely on WhatsApp API access.
+- Deadline wording covers future, imminent, overdue, unset, and invalid deadlines; the message uses the Khatma page's local-time deadline convention.
 - User wants reminders to go only to the existing WhatsApp group for now; Meta WhatsApp Business Platform is not set up.
 - Automatic posting to the existing group is not available from the platform without an eligible WhatsApp integration. The admin-push workaround was offered but not selected, so scheduled delivery remains unimplemented.

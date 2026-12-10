@@ -5588,16 +5588,54 @@
                 const total = 60;
                 const completed = Math.min(total, Math.max(0, Number(data.completed_count) || 0));
                 const remaining = total - completed;
-                const active = Math.min(remaining, Math.max(0, Number(data.active_count) || 0));
-                const percentage = Math.round((completed / total) * 100);
                 const khatmaName = data.khatma_name || document.title;
                 const shareUrl = window.location.href.split('?')[0].split('#')[0];
 
+                let deadlineText;
+                if (!data.deadline || data.deadline === 'None') {
+                    deadlineText = currentLang === 'ar' ? '⏳ لم يُحدد موعد للختمة'
+                        : currentLang === 'fr' ? '⏳ Aucune date limite définie'
+                            : '⏳ No deadline set';
+                } else {
+                    const deadline = new Date(data.deadline.replace(/-/g, '/')).getTime();
+                    const diff = deadline - Date.now();
+                    if (Number.isNaN(deadline)) {
+                        console.error('Invalid Khatma deadline:', data.deadline);
+                        deadlineText = currentLang === 'ar' ? '⏳ تعذر تحديد الوقت المتبقي'
+                            : currentLang === 'fr' ? '⏳ Impossible de calculer le temps restant'
+                                : '⏳ Could not calculate time remaining';
+                    } else if (diff <= 0) {
+                        deadlineText = currentLang === 'ar' ? '⏳ انقضى موعد الختمة'
+                            : currentLang === 'fr' ? '⏳ La date limite est passée'
+                                : '⏳ The deadline has passed';
+                    } else {
+                        const days = Math.floor(diff / 86400000);
+                        const hours = Math.floor(diff / 3600000);
+                        if (currentLang === 'ar') {
+                            const dayText = days === 1 ? 'يوم واحد' : days === 2 ? 'يومان'
+                                : days <= 10 ? `${days} أيام` : `${days} يومًا`;
+                            const hourText = hours === 1 ? 'ساعة واحدة' : hours === 2 ? 'ساعتان'
+                                : hours <= 10 ? `${hours} ساعات` : `${hours} ساعة`;
+                            deadlineText = days > 0 ? `⏳ بقي ${dayText} على موعد الختمة`
+                                : hours > 0 ? `⏳ بقي ${hourText} على موعد الختمة`
+                                    : '⏳ بقي أقل من ساعة على موعد الختمة';
+                        } else if (currentLang === 'fr') {
+                            deadlineText = days > 0 ? `⏳ ${days} jour${days === 1 ? '' : 's'} avant la date limite`
+                                : hours > 0 ? `⏳ ${hours} heure${hours === 1 ? '' : 's'} avant la date limite`
+                                    : '⏳ Moins d’une heure avant la date limite';
+                        } else {
+                            deadlineText = days > 0 ? `⏳ ${days} day${days === 1 ? '' : 's'} until the deadline`
+                                : hours > 0 ? `⏳ ${hours} hour${hours === 1 ? '' : 's'} until the deadline`
+                                    : '⏳ Less than an hour until the deadline';
+                        }
+                    }
+                }
+
                 const shareText = currentLang === 'ar'
-                    ? `📣 تذكير بقراءة الأحزاب\n🕌 ${khatmaName}\n✅ تمت قراءة ${completed} من ${total} حزبًا (${percentage}٪)\n⏳ المتبقي لإتمام الختمة: ${remaining} حزبًا\n📌 المحجوز حاليًا للقراءة: ${active} حزبًا\n\nفلنقرأ ما حجزناه ونشجع بعضنا، تقبل الله منكم 🌿\n🔗 ${shareUrl}`
+                    ? `📣 تذكير بختمتنا: ${khatmaName} 🕌\n\n✅ تمت قراءة ${completed} من ${total} حزبًا\n📖 المتبقي: ${remaining} حزبًا\n${deadlineText}\n\nلنحرص على قراءة أحزابنا ونشجّع بعضنا حتى نُتمّ الختمة معًا 🌿\n\nتقبّل الله منكم وبارك في أوقاتكم 🤲\n\n🔗 رابط الختمة: ${shareUrl}`
                     : currentLang === 'fr'
-                        ? `📣 Rappel de lecture\n🕌 ${khatmaName}\n✅ ${completed} hizbs lus sur ${total} (${percentage} %)\n⏳ Restants pour terminer la Khatma : ${remaining}\n📌 Actuellement réservés : ${active}\n\nContinuons notre lecture et encourageons-nous. Qu'Allah accepte vos efforts 🌿\n🔗 ${shareUrl}`
-                        : `📣 Reading reminder\n🕌 ${khatmaName}\n✅ ${completed} of ${total} Hizbs read (${percentage}%)\n⏳ Left to complete the Khatma: ${remaining} Hizbs\n📌 Currently reserved to read: ${active} Hizbs\n\nLet’s keep reading and encourage one another. May Allah accept your efforts 🌿\n🔗 ${shareUrl}`;
+                        ? `📣 Rappel de notre Khatma : ${khatmaName} 🕌\n\n✅ ${completed} hizbs lus sur ${total}\n📖 Restants : ${remaining} hizbs\n${deadlineText}\n\nLisons nos hizbs et encourageons-nous pour terminer la Khatma ensemble 🌿\n\nQu'Allah accepte vos efforts et bénisse votre temps 🤲\n\n🔗 Lien de la Khatma : ${shareUrl}`
+                        : `📣 Khatma reminder: ${khatmaName} 🕌\n\n✅ ${completed} of ${total} Hizbs read\n📖 Remaining: ${remaining} Hizbs\n${deadlineText}\n\nLet’s read our Hizbs and encourage one another to complete the Khatma together 🌿\n\nMay Allah accept your efforts and bless your time 🤲\n\n🔗 Khatma link: ${shareUrl}`;
 
                 if (navigator.share) {
                     try {

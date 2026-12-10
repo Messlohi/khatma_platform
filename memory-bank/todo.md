@@ -1,6 +1,8 @@
 # Todo List
 
 ## Current Tasks
+- [x] Update the shared reminder with the approved encouragement and time remaining until the Khatma deadline
+- [x] Verify upcoming, imminent, overdue, and unset deadlines and update the handoff
 - [x] Add a WhatsApp-ready reminder share option for all users with completed and remaining Hizb counts in Arabic, English, and French
 - [x] Verify the reminder text uses total completed Hizbs and accurately derives Hizbs still unread
 - [x] Run focused template/backend checks and update the memory-bank handoff
@@ -78,4 +80,5 @@ All tasks completed:
 ## Review
 
 - The all-user share option uses the existing Khatma status payload and system share sheet; it does not send automatically or depend on WhatsApp API access.
-- The reminder reports completed of 60, total incomplete, currently reserved, and the clean Khatma URL; the focused Node behavior check and `git diff --check` passed.
+- The original reminder reported completed of 60, total incomplete, currently reserved, and the clean Khatma URL; the focused Node behavior check and `git diff --check` passed.
+- The updated reminder reports completed and remaining Hizbs, time to deadline, encouragement, and the clean link; `node --test test_reminder.js` covers deadline states and translations.
