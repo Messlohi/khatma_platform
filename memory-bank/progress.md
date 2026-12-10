@@ -66,5 +66,5 @@
 ## Deployment
 
 - Configured for PythonAnywhere deployment
-- Proxy support for free tier hosting
+- Web-only startup; no Telegram proxy or token required
 - Gunicorn ready for production
