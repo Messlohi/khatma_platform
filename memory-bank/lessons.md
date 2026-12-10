@@ -49,3 +49,7 @@ Web users get negative IDs based on timestamp to avoid collision with Telegram u
 4. **API Security**: Developer endpoints are protected by `X-Dev-Key` header authentication.
 
 5. **WAL Mode**: Always enable WAL mode (`PRAGMA journal_mode=WAL`) for better concurrency.
+
+### Reminder-sharing behavior
+
+The manual reading-reminder share is available to all users and uses live Khatma progress; do not assume Telegram or automatic WhatsApp delivery. Admin-scheduled delivery is a separate workflow requiring an explicit destination and timing policy. Derive remaining-to-complete as 60 minus completed Hizbs, because reserved but incomplete Hizbs are still unread.

@@ -2,7 +2,7 @@
 
 ## Current System State
 
-The Khatma Platform is operational and running. The system handles both Telegram bot interactions and web-based access for Quran Khatma management.
+The Khatma Platform's web interface is operational for Quran Khatma management. Telegram integration remains in the codebase, but the user reports that Telegram is no longer working; do not rely on it for new reminder features.
 
 ## Active Development Areas
 
@@ -85,3 +85,11 @@ The system supports multiple independent Khatmas:
 - Potential for improved mobile responsiveness
 - May need pagination optimization for large Khatmas
 - Rotation assumes 60 hizbs per day of capacity; if total quotas exceed 60 the board reports `shortfall` instead of silently dropping readers.
+
+## Latest Reminder Feature
+
+- The share-options modal includes a reading reminder option for all users in `templates/khatma.html`.
+- It uses the current `/api/khatma` status payload to share completed, total incomplete, and currently reserved Hizb counts with the clean Khatma link.
+- Reminder copy is available in Arabic, English, and French and uses the existing device share sheet; it does not send automatically or rely on WhatsApp API access.
+- User wants reminders to go only to the existing WhatsApp group for now; Meta WhatsApp Business Platform is not set up.
+- Automatic posting to the existing group is not available from the platform without an eligible WhatsApp integration. The admin-push workaround was offered but not selected, so scheduled delivery remains unimplemented.

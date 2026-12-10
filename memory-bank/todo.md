@@ -1,6 +1,10 @@
 # Todo List
 
 ## Current Tasks
+- [x] Add a WhatsApp-ready reminder share option for all users with completed and remaining Hizb counts in Arabic, English, and French
+- [x] Verify the reminder text uses total completed Hizbs and accurately derives Hizbs still unread
+- [x] Run focused template/backend checks and update the memory-bank handoff
+- [ ] Resolve a no-Meta schedule workflow for the existing WhatsApp group; automatic group posting requires an eligible WhatsApp integration, and the proposed admin-push fallback was not selected
 - [x] Fix time rendering in activity feed on `templates/khatma.html` (pass `"timestamp"` in API and use it in JS)
 - [x] Fix `NULL` timestamps in `mark_all_done` in `app.py` by specifying `datetime('now')` explicitly in the batch SQL inserts
 - [x] Run a one-off database update script to fill existing `NULL` timestamps in `completed_hizb` and `hizb_assignments` to avoid empty displays for existing entries
@@ -63,3 +67,8 @@ All tasks completed:
 - `undo_round()` restores a round from `khatma_rounds.details` (pending assignments + pre-close completions)
 - `get_rotation_schedule()` builds the full planned schedule; CSV/print are rendered client-side
 - `completed_hizb` is protected by a unique index; all writes use `INSERT OR IGNORE`
+
+## Review
+
+- The all-user share option uses the existing Khatma status payload and system share sheet; it does not send automatically or depend on WhatsApp API access.
+- The reminder reports completed of 60, total incomplete, currently reserved, and the clean Khatma URL; the focused Node behavior check and `git diff --check` passed.

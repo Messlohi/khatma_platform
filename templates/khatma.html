@@ -2409,6 +2409,10 @@
                     style="display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0; background: #25d366;">
                     📱 <span data-t="share_text_opt">دعوة نصية (واتساب/رسائل)</span>
                 </button>
+                <button id="share-reading-reminder-btn" class="btn btn-primary" onclick="executeShareReadingReminder()"
+                    style="display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0; background: #15803d;">
+                    📣 <span data-t="share_reading_reminder_opt">تذكير بقراءة الأحزاب والتقدم</span>
+                </button>
                 <button class="btn btn-primary" onclick="handleInviteCardClick()"
                     style="display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0; background: var(--secondary);">
                     🖼️ <span data-t="share_invite_opt">بطاقة دعوة مع الرابط (صورة)</span>
@@ -2566,6 +2570,7 @@
                     save_name: "حفظ",
                     share_options_title: "📤 خيارات المشاركة",
                     share_text_opt: "📱 دعوة نصية (واتساب/رسائل)",
+                    share_reading_reminder_opt: "📣 تذكير بقراءة الأحزاب والتقدم",
                     share_invite_opt: "🖼️ بطاقة دعوة مع الرابط (صورة)",
                     share_link_opt: "🔗 نسخ/مشاركة الرابط فقط",
                     invite_title: "انضم إلينا في الختمة",
@@ -2688,6 +2693,7 @@
                     save_name: "Save",
                     share_options_title: "📤 Share Options",
                     share_text_opt: "📱 Text Invite (WhatsApp/SMS)",
+                    share_reading_reminder_opt: "📣 Reading reminder & progress",
                     share_invite_opt: "🖼️ Invite Card with Link (Image)",
                     share_link_opt: "🔗 Copy/Share Link Only",
                     invite_title: "Join Our Khatma",
@@ -2809,6 +2815,7 @@
                     save_name: "Enregistrer",
                     share_options_title: "📤 Options de partage",
                     share_text_opt: "📱 Invitation texte (WhatsApp/SMS)",
+                    share_reading_reminder_opt: "📣 Rappel de lecture et progression",
                     share_invite_opt: "🖼️ Carte d'invitation avec lien (Image)",
                     share_link_opt: "🔗 Copier/Partager lien uniquement",
                     invite_title: "Rejoignez notre Khatma",
@@ -5562,6 +5569,57 @@
                         alert(currentLang === 'ar' ? '✅ تم نسخ نص الدعوة!' : (currentLang === 'fr' ? '✅ Invitation copiée!' : '✅ Invite text copied!'));
                         isSharing = false;
                     }).catch(() => isSharing = false);
+                }
+            }
+
+            async function executeShareReadingReminder() {
+                closeShareOptions();
+
+                const data = window.hizbData;
+                if (!data) {
+                    alert(currentLang === 'ar'
+                        ? 'تعذر تحميل تقدم الختمة. يرجى المحاولة مرة أخرى.'
+                        : (currentLang === 'fr'
+                            ? 'Impossible de charger la progression. Veuillez réessayer.'
+                            : 'Could not load Khatma progress. Please try again.'));
+                    return;
+                }
+
+                const total = 60;
+                const completed = Math.min(total, Math.max(0, Number(data.completed_count) || 0));
+                const remaining = total - completed;
+                const active = Math.min(remaining, Math.max(0, Number(data.active_count) || 0));
+                const percentage = Math.round((completed / total) * 100);
+                const khatmaName = data.khatma_name || document.title;
+                const shareUrl = window.location.href.split('?')[0].split('#')[0];
+
+                const shareText = currentLang === 'ar'
+                    ? `📣 تذكير بقراءة الأحزاب\n🕌 ${khatmaName}\n✅ تمت قراءة ${completed} من ${total} حزبًا (${percentage}٪)\n⏳ المتبقي لإتمام الختمة: ${remaining} حزبًا\n📌 المحجوز حاليًا للقراءة: ${active} حزبًا\n\nفلنقرأ ما حجزناه ونشجع بعضنا، تقبل الله منكم 🌿\n🔗 ${shareUrl}`
+                    : currentLang === 'fr'
+                        ? `📣 Rappel de lecture\n🕌 ${khatmaName}\n✅ ${completed} hizbs lus sur ${total} (${percentage} %)\n⏳ Restants pour terminer la Khatma : ${remaining}\n📌 Actuellement réservés : ${active}\n\nContinuons notre lecture et encourageons-nous. Qu'Allah accepte vos efforts 🌿\n🔗 ${shareUrl}`
+                        : `📣 Reading reminder\n🕌 ${khatmaName}\n✅ ${completed} of ${total} Hizbs read (${percentage}%)\n⏳ Left to complete the Khatma: ${remaining} Hizbs\n📌 Currently reserved to read: ${active} Hizbs\n\nLet’s keep reading and encourage one another. May Allah accept your efforts 🌿\n🔗 ${shareUrl}`;
+
+                if (navigator.share) {
+                    try {
+                        await navigator.share({
+                            title: khatmaName,
+                            text: shareText
+                        });
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.error('Reminder share failed:', err);
+                    }
+                    return;
+                }
+
+                try {
+                    await navigator.clipboard.writeText(shareText);
+                    alert(currentLang === 'ar'
+                        ? '✅ تم نسخ تذكير القراءة والتقدم!'
+                        : (currentLang === 'fr'
+                            ? '✅ Rappel et progression copiés !'
+                            : '✅ Reading reminder and progress copied!'));
+                } catch (err) {
+                    console.error('Reminder copy failed:', err);
                 }
             }
 
