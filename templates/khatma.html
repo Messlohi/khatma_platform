@@ -1986,6 +1986,7 @@
             <!-- Assignment Manager -->
             <div id="admin-tab-assign" style="display: none;">
                 <div id="rotation-status-card" class="rotation-status-card" style="display: none;"></div>
+                <div id="rotation-quota-total" aria-live="polite"></div>
                 <div id="admin-coverage-warning" class="admin-warning" style="display: none;"></div>
 
                 <div class="admin-bulk-add">
@@ -1993,7 +1994,7 @@
                     <textarea id="admin-new-members" rows="3"
                         placeholder="مثال:&#10;أحمد محمد&#10;سارة علي: 3&#10;عبد الله حسن"></textarea>
                     <div class="admin-bulk-add-actions">
-                        <small>في وضع التدوير يُوزَّع عليهم تلقائياً. لتحديد نصيب مختلف اكتب «الاسم: العدد».</small>
+                        <small>أضف الأسماء ثم حدد نصيب كل مشارك من الصف قبل بدء التدوير.</small>
                         <button class="btn btn-primary admin-tool-btn" onclick="adminAddMembers()">➕ إضافة المشاركين</button>
                     </div>
                 </div>
@@ -2006,11 +2007,13 @@
                         تلقائي</button>
                     <button class="btn btn-secondary admin-tool-btn" onclick="adminStartRotation()">🔁 بدء
                         التدوير</button>
+                    <button class="btn btn-outline admin-tool-btn" id="admin-stop-rotation" onclick="adminStopRotation()"
+                        style="display: none;">⏹️ إيقاف التدوير</button>
                     <button class="btn btn-outline admin-tool-btn" onclick="adminCloseRound()">🌙 إغلاق الدورة</button>
                     <button class="btn btn-outline admin-tool-btn" id="admin-undo-round-btn" onclick="adminUndoRound()"
                         style="display: none;">↩️ تراجع عن الإغلاق</button>
                     <button class="btn btn-outline admin-tool-btn" id="admin-schedule-btn" onclick="adminShowSchedule()"
-                        style="display: none;">📅 جدول التدوير</button>
+                        style="display: none;">📅 سجل التدوير</button>
                     <button class="btn btn-outline admin-tool-btn" onclick="adminClearAssignments()">🗑️ مسح
                         التوزيع</button>
                 </div>
@@ -2036,12 +2039,8 @@
                         <input type="number" id="rules-per-person" min="1" max="60">
                     </div>
                     <div class="form-group" style="margin-bottom: 12px;">
-                        <label>⏭️ مقدار التدوير</label>
-                        <input type="number" id="rules-step" min="1" max="60">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 12px;">
-                        <label>⏳ عدد الدورات</label>
-                        <input type="number" id="rules-days" min="1" max="365">
+                        <label>⏳ حد الدورات (اختياري، 0 بلا حد)</label>
+                        <input type="number" id="rules-days" min="0" max="365">
                     </div>
                     <div class="form-group" style="margin-bottom: 12px;">
                         <label>⏱️ مدة الدورة (أيام)</label>
@@ -2070,9 +2069,54 @@
                     </div>
                 </div>
                 <p style="font-size: 0.8rem; color: #6b7280; margin-bottom: 10px;">
-                    مثال: 30 مشاركاً × حزبان لكل شخص = 60 حزباً في كل دورة. مع تدوير بمقدار 2 يقرأ كل مشارك
-                    القرآن كاملاً خلال 30 دورة. مدة الدورة الافتراضية يوم واحد.
+                    يتحرك كل مشارك بحسب نصيبه، وتُراعى الأحزاب التي أكملها وتُعطى الأولوية للأقدم انتظاراً.
                 </p>
+                <details style="margin-bottom: 12px;">
+                    <summary>⚙️ إعدادات متقدمة</summary>
+                    <div class="form-group">
+                        <label for="rules-priority">أولوية التوزيع بعد طلبات الانتظار</label>
+                        <select id="rules-priority">
+                            <option value="larger">النصيب الأكبر أولاً</option>
+                            <option value="list">ترتيب قائمة المشاركين</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="rules-free-choice">اختيار الأحزاب الحرة عند التعارض</label>
+                        <select id="rules-free-choice">
+                            <option value="nearest">الأقرب بعد النصيب المطلوب</option>
+                            <option value="lowest">الأقل رقماً</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="rules-fallback">عند عدم توفر أحزاب غير مقروءة</label>
+                        <select id="rules-fallback">
+                            <option value="repeat">إسناد حزب مكرر</option>
+                            <option value="skip">ترك النصيب ناقصاً</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="rules-read-mode">احتساب تقدم القراءة</label>
+                        <select id="rules-read-mode">
+                            <option value="completed">الأحزاب المكتملة فقط</option>
+                            <option value="assigned">الأحزاب المسندة</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="rules-cycle-scope">نهاية دورة القراءة</label>
+                        <select id="rules-cycle-scope">
+                            <option value="person">لكل مشارك على حدة</option>
+                            <option value="group">عندما يكمل جميع المشاركين</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="rules-count-timing">سريان تعديل النصيب</label>
+                        <select id="rules-count-timing">
+                            <option value="next">الدورة القادمة</option>
+                            <option value="immediate">فوراً دون المساس بالمكتمل أو بنصيب الآخرين</option>
+                        </select>
+                    </div>
+                    <small>لا يمكن تغيير طريقة الاحتساب أو نهاية الدورة بعد البدء حفاظاً على السجل.</small>
+                </details>
                 <button class="btn btn-primary" onclick="saveRotationRules()">💾 حفظ القواعد</button>
             </div>
 
@@ -2302,7 +2346,7 @@
         <div class="modal-content"
             style="max-width: 1100px; width: 96%; text-align: right; max-height: 88vh; overflow: auto;">
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
-                <h3 style="margin: 0;">📅 جدول التدوير</h3>
+                <h3 style="margin: 0;">📅 سجل التدوير</h3>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                     <button class="btn btn-outline admin-tool-btn" onclick="downloadScheduleCsv()">⬇️ CSV</button>
                     <button class="btn btn-outline admin-tool-btn" onclick="printSchedule()">🖨️ طباعة</button>
@@ -4201,25 +4245,30 @@
                 const card = document.getElementById('rotation-status-card');
                 if (rules.mode === 'rotation') {
                     card.style.display = 'block';
+                    if (!rules.rotation_started) {
+                        card.textContent = 'حدد نصيب كل مشارك ثم اضغط «بدء التدوير».';
+                    } else {
                     const next = eod.finished
                         ? 'انتهى البرنامج'
                         : (eod.overdue
                             ? `⚠️ متأخرة (${eod.next_eod}) — بانتظار إغلاق الدورة`
                             : (eod.next_eod || '-'));
                     const interval = eod.rotation_interval_days || rules.rotation_interval_days || 1;
-                    const totalDays = eod.total_days || ((eod.rotation_days || rules.rotation_days || 30) * interval);
                     const lengthLabel = interval > 1 ? `كل ${interval} أيام` : 'كل يوم';
-                    card.innerHTML = `🔁 <b>وضع التدوير</b> — الدورة <b>${eod.active_round || 1}</b> من <b>${eod.rotation_days || rules.rotation_days || 30}</b> (${lengthLabel})<br>
+                    const limit = rules.rotation_days ? ` من <b>${rules.rotation_days}</b>` : ' (بلا حد)';
+                    card.innerHTML = `🔁 <b>وضع التدوير</b> — الدورة <b>${eod.active_round || 1}</b>${limit} (${lengthLabel})<br>
                         ⏳ نهاية الدورة الحالية: <b>${next}</b><br>
-                        📅 المدة الكلية: <b>${totalDays}</b> يوماً<br>
                         🔄 تتغيّر الأحزاب عند إغلاق الدورة<br>
                         ✅ إغلاق الدورة: <b>${eod.require_eod_confirm ? 'بانتظار تأكيد الأدمن' : 'تلقائي'}</b>
                         ${eod.finished ? '<br>🎉 اكتمل برنامج التدوير' : ''}`;
+                    }
                 } else {
                     card.style.display = 'none';
                 }
 
                 const undoBtn = document.getElementById('admin-undo-round-btn');
+                document.getElementById('admin-stop-rotation').style.display =
+                    rules.mode === 'rotation' && rules.rotation_started && !rules.rotation_finished ? 'inline-block' : 'none';
                 if (undoBtn) {
                     undoBtn.style.display = (rules.mode === 'rotation' && (eod.current_round || 0) > 0)
                         ? 'inline-block' : 'none';
@@ -4236,27 +4285,28 @@
 
                 const list = document.getElementById('admin-assignment-list');
                 list.innerHTML = '';
-                const users = adminBoard.users || [];
+                const users = [...(adminBoard.users || [])];
+                if (rules.mode === 'rotation') {
+                    users.sort((a, b) => (a.slot ?? Number.MAX_SAFE_INTEGER) - (b.slot ?? Number.MAX_SAFE_INTEGER));
+                }
+                const total = users.filter(u => u.member_active).reduce((sum, u) => sum + Number(u.per_person || 0), 0);
+                document.getElementById('rotation-quota-total').textContent =
+                    rules.mode === 'rotation' ? `المجموع: ${total}/60 حزباً لكل دورة` : '';
                 if (!users.length) {
                     list.innerHTML = '<p style="text-align:center;color:#9ca3af;">لا يوجد مشاركون بعد.</p>';
                 }
 
                 const unassigned = adminBoard.unassigned_hizbs || [];
                 const shortfall = adminBoard.shortfall || 0;
-                const quotaWarnings = adminBoard.quota_warnings || [];
                 const warn = document.getElementById('admin-coverage-warning');
                 if (warn) {
-                    if (rules.mode === 'rotation' && (unassigned.length || shortfall || quotaWarnings.length)) {
+                    if (rules.mode === 'rotation' && rules.rotation_started && (unassigned.length || shortfall)) {
                         let msg = '';
                         if (unassigned.length) {
                             msg += `⚠️ يوجد <b>${unassigned.length}</b> حزباً غير موزع في الدورة الحالية (${adminBoard.coverage || 0}/60).`;
                         }
                         if (shortfall) {
                             msg += `${msg ? '<br>' : ''}⚠️ <b>${shortfall}</b> حزباً من نصيب المشاركين لم يُسند بعد، قد يكون العدد أكبر من طاقة اليوم (60 حزباً).`;
-                        }
-                        if (quotaWarnings.length) {
-                            const names = quotaWarnings.slice(0, 3).map(q => escapeHtml(q.name || q.uid)).join('، ');
-                            msg += `${msg ? '<br>' : ''}⚠️ نصيب ${names}${quotaWarnings.length > 3 ? ' وآخرون' : ''} أقل من مقدار التدوير (${quotaWarnings[0].step})، لذا قد لا يقرأون كل الأحزاب.`;
                         }
                         if (shortfall) {
                             msg += `<br><button onclick="adminFillGaps()">⚖️ توزيع المتبقي تلقائياً</button>`;
@@ -4297,7 +4347,7 @@
                             </div>
                             <div class="assignment-actions">
                                 ${rules.mode === 'rotation'
-                                    ? `<div class="assignment-quota">🎯 نصيب/شخص <input type="number" min="1" max="60" value="${u.per_person}" onchange="adminSetMemberPer('${u.id}', this.value)"></div>`
+                                    ? `<label class="assignment-quota">🎯 أحزاب لكل دورة <input type="number" min="1" max="60" value="${u.per_person}" onchange="adminSetMemberPer('${u.id}', this.value)"></label>`
                                     : ''}
                                 <button class="assignment-action" onclick="openAssignModal('${u.id}', '${escapeJs(u.name)}')">🗂️ توزيع</button>
                                 <button class="assignment-action" onclick="adminCompleteUserHizbs('${u.id}')">✅ إتمام الكل</button>
@@ -4499,6 +4549,8 @@
                             msg += ` وتوزيع ${data.assigned} حزباً في الدورة الحالية`;
                         } else if (data.rotation === 'round_full') {
                             msg += ` — كل أحزاب اليوم موزعة، سيشاركون ابتداءً من الدور القادم`;
+                        } else if (data.rotation === 'next_round') {
+                            msg += ' — يبدأ نصيبهم في الدورة القادمة';
                         }
                         await customAlert(msg, '', '✅');
                     } else {
@@ -4512,7 +4564,12 @@
             }
 
             async function adminSetMemberPer(uid, value) {
-                const per = Math.max(1, Math.min(60, parseInt(value) || 2));
+                const per = Number(value);
+                if (!Number.isInteger(per) || per < 1 || per > 60) {
+                    await customAlert('أدخل عدداً صحيحاً بين 1 و60.', '', '❌');
+                    await loadAssignmentBoard();
+                    return;
+                }
                 showLoading(true);
                 try {
                     const res = await fetch('/api/admin/member/update', {
@@ -4527,6 +4584,9 @@
                     if (data.success) {
                         await loadAssignmentBoard();
                         await refreshData();
+                        if (data.next_round) {
+                            await customAlert('يسري التغيير ابتداءً من الدورة القادمة.', '', 'ℹ️');
+                        }
                         if (data.unassigned_hizbs && data.unassigned_hizbs.length) {
                             await customAlert(
                                 `تم تحديث نصيب المشارك. تبقى ${data.unassigned_hizbs.length} حزباً غير موزع في اليوم.`,
@@ -4535,6 +4595,7 @@
                         }
                     } else {
                         await customAlert(data.error || 'فشل التحديث', '', '❌');
+                        await loadAssignmentBoard();
                     }
                 } catch (e) {
                     await customAlert('خطأ في الاتصال', '', '❌');
@@ -4580,6 +4641,9 @@
 
             async function adminAutoDistribute() {
                 if (!adminBoard) return;
+                if (adminBoard.rules && adminBoard.rules.mode === 'rotation') {
+                    return adminStartRotation();
+                }
                 const per = parseInt(document.getElementById('admin-bulk-per-person').value) || 2;
                 const ok = await customConfirm(`توزيع الأحزاب الستين على المشاركين (${per} لكل شخص)؟ سيتم استبدال التوزيع الحالي.`);
                 if (!ok) return;
@@ -4613,10 +4677,9 @@
 
             async function adminStartRotation() {
                 if (!adminBoard) return;
-                const per = parseInt(document.getElementById('admin-bulk-per-person').value) || 2;
                 const startDate = (adminBoard.rules && adminBoard.rules.rotation_start_date)
                     || new Date().toISOString().slice(0, 10);
-                const ok = await customConfirm(`بدء التدوير من ${startDate} بمعدل ${per} أحزاب لكل مشارك؟ سيتم إعادة تعيين التوزيع الحالي.`);
+                const ok = await customConfirm(`بدء التدوير من ${startDate} وفق نصيب كل مشارك؟ سيتم إعادة تعيين التوزيع الحالي.`);
                 if (!ok) return;
                 showLoading(true);
                 try {
@@ -4625,7 +4688,7 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             khatma_id: khatmaId, admin_uid: webUserUid, admin_pin: webUserPin,
-                            start_date: startDate, per_person: per, reset: true
+                            start_date: startDate, reset: true
                         })
                     });
                     const data = await res.json();
@@ -4671,6 +4734,29 @@
                         );
                     } else {
                         await customAlert(data.error || 'فشل إغلاق الدورة', '', '❌');
+                    }
+
+                    async function adminStopRotation() {
+                        if (!await customConfirm('إيقاف التدوير؟ سيبقى السجل محفوظاً.')) return;
+                        showLoading(true);
+                        try {
+                            const res = await fetch('/api/admin/rotation/stop', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ khatma_id: khatmaId, admin_uid: webUserUid, admin_pin: webUserPin })
+                            });
+                            const data = await res.json();
+                            if (!res.ok) {
+                                await customAlert(data.error || 'فشل إيقاف التدوير', '', '❌');
+                                return;
+                            }
+                            await loadAssignmentBoard();
+                            await refreshData();
+                        } catch (e) {
+                            await customAlert('خطأ في الاتصال', '', '❌');
+                        } finally {
+                            showLoading(false);
+                        }
                     }
                 } catch (e) {
                     await customAlert('خطأ في الاتصال', '', '❌');
@@ -4743,6 +4829,11 @@
                 return `<span class="hizb-nums">${hizbs.join(', ')}</span>`;
             }
 
+            function historyHizbs(entry) {
+                if (!entry.hizbs.length) return '—';
+                return entry.hizbs.map(h => `${h}${entry.completed.includes(h) ? ' ✅' : ''}${entry.repeats.includes(h) ? ' 🔁' : ''}${entry.withdrawn.includes(h) ? ' ↩️' : ''}`).join('، ');
+            }
+
             async function adminShowSchedule() {
                 if (!adminBoard) return;
                 showLoading(true);
@@ -4777,39 +4868,12 @@
                 scheduleView = view;
                 updateScheduleViewButtons(view);
 
-                const interval = data.rotation_interval_days || 1;
                 const members = data.members || [];
                 const rounds = data.rounds || [];
                 const summary = document.getElementById('schedule-summary');
-                const wideHint = members.length > 12
-                    ? ' · 💡 مع هذا العدد من القراء استخدم «حسب الدورة» للعرض والطباعة'
-                    : '';
-                summary.innerHTML = `عدد الدورات: <b>${data.rotation_days}</b> · مدة الدورة: <b>${interval}</b> ${interval > 1 ? 'أيام' : 'يوم'} · المدة الكلية: <b>${data.total_days}</b> يوماً · مقدار التدوير: <b>${data.rotation_step}</b>${wideHint}`;
-
-                const lowCoverage = rounds.filter(r => (r.coverage || 0) < 60);
-                const short = members.filter(m => (m.total || 0) < 60);
-                const over = members.filter(m => (m.total || 0) > 60);
+                summary.textContent = '✅ مكتمل · 🔁 تكرار · ↩️ إسناد أُلغي. الأحزاب المستقبلية تعتمد على طريقة الاحتساب والإنجاز.';
                 const warn = document.getElementById('schedule-warning');
-                let msgs = [];
-                if (!members.length) msgs.push('لا يوجد مشاركون نشطون بعد.');
-                if (lowCoverage.length) {
-                    const minCoverage = Math.min(...lowCoverage.map(r => r.coverage || 0));
-                    msgs.push(`⚠️ ${lowCoverage.length} دورة لا تغطي كل الأحزاب الستين (أقل تغطية: ${minCoverage}/60). أضف مشاركين أو ارفع النصيب.`);
-                }
-                if (short.length) {
-                    const minTotal = Math.min(...short.map(m => m.total || 0));
-                    msgs.push(`⚠️ ${short.length} مشاركاً لن يقرأ 60 حزباً خلال البرنامج (أقل إجمالي: ${minTotal}).`);
-                }
-                if (over.length) {
-                    const maxTotal = Math.max(...over.map(m => m.total || 0));
-                    msgs.push(`ℹ️ ${over.length} مشاركاً سيقرأ أكثر من 60 حزباً (حتى ${maxTotal}) — أي سيعيد بعض الأحزاب. قلّل النصيب أو مقدار التدوير إن لم يكن ذلك مقصوداً.`);
-                }
-                if (msgs.length) {
-                    warn.innerHTML = msgs.join('<br>');
-                    warn.style.display = 'block';
-                } else {
-                    warn.style.display = 'none';
-                }
+                warn.style.display = 'none';
 
                 const wrap = document.getElementById('schedule-table-wrap');
                 if (view === 'round') {
@@ -4822,11 +4886,11 @@
                             <div class="schedule-card-head">
                                 <b>الدورة ${r.round}</b>
                                 <span class="meta">${dateLabel}</span>
-                                <span class="meta">${r.coverage || 0}/60</span>
+                                <span class="meta">${r.coverage || 0}/60 مكتمل${r.closed ? ' · مغلقة' : ' · جارية'}</span>
                             </div>
                             <div class="schedule-round-entries">`;
                         (r.entries || []).forEach(e => {
-                            html += `<div><span>${escapeHtml(e.name)}</span><span>${hizbList(e.hizbs)}</span></div>`;
+                            html += `<div><span>${escapeHtml(e.name)}</span><span>${historyHizbs(e)}</span></div>`;
                         });
                         html += '</div></div>';
                     });
@@ -4840,7 +4904,7 @@
                     rounds.forEach(r => {
                         (r.entries || []).forEach(e => {
                             if (!byMember.has(e.uid)) byMember.set(e.uid, []);
-                            byMember.get(e.uid).push({ round: r.round, hizbs: e.hizbs || [] });
+                            byMember.get(e.uid).push({ ...e, round: r.round });
                         });
                     });
                     let html = '<div class="schedule-members">';
@@ -4849,11 +4913,11 @@
                         html += `<div class="schedule-card">
                             <div class="schedule-card-head">
                                 <b>${escapeHtml(m.name)}</b>
-                                <span class="meta">${m.total || 0} حزباً · ${m.per} في الدورة</span>
+                                <span class="meta">${m.total || 0}/60 · ${m.cycles || 0} ختمة شخصية · ${m.per} في الدورة · ${Math.ceil((60 - (m.total || 0)) / m.per)} دورات على الأقل</span>
                             </div>
                             <div class="schedule-member-rounds">`;
                         entries.forEach(e => {
-                            html += `<span class="chip"><b>${e.round}</b> ${hizbList(e.hizbs)}</span>`;
+                            html += `<span class="chip"><b>${e.round}</b> ${historyHizbs(e)}</span>`;
                         });
                         html += '</div></div>';
                     });
@@ -4870,8 +4934,9 @@
                         ? ''
                         : (r.start_date === r.end_date ? r.start_date : `${r.start_date} ← ${r.end_date}`);
                     html += `<tr><td class="round-col">${r.round}</td><td>${dateLabel}</td>`;
-                    (r.entries || []).forEach(e => {
-                        html += `<td class="${e.hizbs && e.hizbs.length ? '' : 'empty'}">${hizbList(e.hizbs)}</td>`;
+                    members.forEach(m => {
+                        const e = r.entries.find(entry => entry.uid === m.uid);
+                        html += `<td>${e ? historyHizbs(e) : '—'}</td>`;
                     });
                     html += '</tr>';
                 });
@@ -4969,11 +5034,18 @@
                 };
                 setVal('rules-mode', r.mode === 'rotation' ? 'rotation' : 'open');
                 setVal('rules-per-person', r.hizbs_per_person || 2);
-                setVal('rules-step', r.rotation_step || 2);
-                setVal('rules-days', r.rotation_days || 30);
+                setVal('rules-days', r.rotation_days ?? 0);
                 setVal('rules-interval-days', r.rotation_interval_days || 1);
                 setVal('rules-start-date', r.rotation_start_date || '');
                 setVal('rules-eod-time', r.eod_time || '23:59');
+                setVal('rules-priority', r.rotation_priority || 'larger');
+                setVal('rules-free-choice', r.rotation_free_choice || 'nearest');
+                setVal('rules-fallback', r.rotation_fallback || 'repeat');
+                setVal('rules-read-mode', r.rotation_read_mode || 'completed');
+                setVal('rules-cycle-scope', r.rotation_cycle_scope || 'person');
+                setVal('rules-count-timing', r.rotation_count_timing || 'next');
+                document.getElementById('rules-read-mode').disabled = !!r.rotation_started;
+                document.getElementById('rules-cycle-scope').disabled = !!r.rotation_started;
                 const confirmEl = document.getElementById('rules-confirm');
                 if (confirmEl && document.activeElement !== confirmEl) {
                     confirmEl.value = r.require_eod_confirm ? 'admin' : 'auto';
@@ -4986,10 +5058,15 @@
                 const rules = {
                     mode: document.getElementById('rules-mode').value,
                     hizbs_per_person: parseInt(document.getElementById('rules-per-person').value) || 2,
-                    rotation_step: parseInt(document.getElementById('rules-step').value) || 2,
-                    rotation_days: parseInt(document.getElementById('rules-days').value) || 30,
+                    rotation_days: parseInt(document.getElementById('rules-days').value) || 0,
                     rotation_interval_days: parseInt(document.getElementById('rules-interval-days').value) || 1,
                     rotation_start_date: document.getElementById('rules-start-date').value || null,
+                    rotation_priority: document.getElementById('rules-priority').value,
+                    rotation_free_choice: document.getElementById('rules-free-choice').value,
+                    rotation_fallback: document.getElementById('rules-fallback').value,
+                    rotation_read_mode: document.getElementById('rules-read-mode').value,
+                    rotation_cycle_scope: document.getElementById('rules-cycle-scope').value,
+                    rotation_count_timing: document.getElementById('rules-count-timing').value,
                     eod_time: document.getElementById('rules-eod-time').value || '23:59',
                     require_eod_confirm: document.getElementById('rules-confirm').value === 'admin' ? 1 : 0,
                     auto_complete_eod: document.getElementById('rules-auto-complete').checked ? 1 : 0

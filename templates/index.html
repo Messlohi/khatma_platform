@@ -404,7 +404,7 @@
                             </label>
                         </div>
                         <p style="font-size:0.8rem; color:#6b7280; margin-top:5px; margin-right:25px;">
-                            وزّع الأحزاب على المشاركين، وسيتم تدوير التوزيع كل يوم حتى يقرأ الجميع كل الأحزاب.
+                            حدد نصيب كل مشارك ومدة الدورة، ثم ابدأ التوزيع من لوحة التحكم.
                         </p>
 
                         <div id="custom-rules-fields" class="hidden" style="margin-top:12px;">
@@ -413,10 +413,6 @@
                                     <label>📚 أحزاب لكل شخص</label>
                                     <input type="number" id="rules-per-person" value="2" min="1" max="60">
                                 </div>
-                                <div class="form-group" style="flex:1; margin-bottom:12px;">
-                                    <label>⏭️ مقدار التدوير</label>
-                                    <input type="number" id="rules-step" value="2" min="1" max="60">
-                                </div>
                             </div>
                             <div style="display:flex; gap:10px;">
                                 <div class="form-group" style="flex:1; margin-bottom:12px;">
@@ -424,8 +420,8 @@
                                     <input type="date" id="rules-start-date">
                                 </div>
                                 <div class="form-group" style="flex:1; margin-bottom:12px;">
-                                    <label>⏳ عدد الدورات</label>
-                                    <input type="number" id="rules-days" value="30" min="1" max="365">
+                                    <label>⏳ حد الدورات (اختياري، 0 بلا حد)</label>
+                                    <input type="number" id="rules-days" value="0" min="0" max="365">
                                 </div>
                             </div>
                             <div class="form-group" style="margin-bottom:12px;">
@@ -450,7 +446,7 @@
                             </div>
                             <div class="form-group"
                                 style="display:flex; gap:10px; align-items:center; margin-bottom:0;">
-                                <input type="checkbox" id="rules-auto-complete" checked
+                                <input type="checkbox" id="rules-auto-complete"
                                     style="width:auto; transform:scale(1.2);">
                                 <label for="rules-auto-complete"
                                     style="margin:0; font-size:0.9rem; color:#374151; font-weight:500;">
@@ -463,7 +459,7 @@
                                 <textarea id="rules-participants" rows="6"
                                     placeholder="مثال:&#10;أحمد محمد&#10;سارة علي: 3&#10;عبد الله حسن"></textarea>
                                 <small style="color:#6b7280; font-size:0.85rem;">
-                                    سيتم إنشاء المشاركين وتوزيع الأحزاب عليهم تلقائياً عند إنشاء الختمة.
+                                    سيتم إنشاء المشاركين؛ حدد نصيب كل شخص في لوحة التحكم ثم ابدأ التدوير.
                                     لتحديد نصيب مختلف لكل شخص اكتب الاسم ثم «:» ثم عدد الأحزاب (مثال: سارة: 3).
                                 </small>
                             </div>
@@ -762,8 +758,7 @@
             const rules = customRulesEnabled ? {
                 mode: 'rotation',
                 hizbs_per_person: parseInt(document.getElementById('rules-per-person').value) || 2,
-                rotation_step: parseInt(document.getElementById('rules-step').value) || 2,
-                rotation_days: parseInt(document.getElementById('rules-days').value) || 30,
+                rotation_days: parseInt(document.getElementById('rules-days').value) || 0,
                 rotation_interval_days: parseInt(document.getElementById('rules-interval-days').value) || 1,
                 rotation_start_date: document.getElementById('rules-start-date').value || null,
                 eod_time: document.getElementById('rules-eod-time').value || '23:59',

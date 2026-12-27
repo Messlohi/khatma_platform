@@ -128,10 +128,17 @@ class DatabaseManager:
                 ("last_eod_date", "TEXT"),
                 ("rotation_finished", "INTEGER DEFAULT 0"),
                 ("rules_json", "TEXT"),
+                ("rotation_priority", "TEXT DEFAULT 'larger'"),
+                ("rotation_free_choice", "TEXT DEFAULT 'nearest'"),
+                ("rotation_fallback", "TEXT DEFAULT 'repeat'"),
+                ("rotation_read_mode", "TEXT DEFAULT 'completed'"),
+                ("rotation_cycle_scope", "TEXT DEFAULT 'person'"),
+                ("rotation_count_timing", "TEXT DEFAULT 'next'"),
             ]:
                 try:
                     c.execute(f"ALTER TABLE khatmas ADD COLUMN {col} {ddl}")
                 except: pass
+
 
             # New: Activity log table for audit trail
             c.execute('''CREATE TABLE IF NOT EXISTS activity_log (
@@ -167,6 +174,15 @@ class DatabaseManager:
                 PRIMARY KEY (khatma_id, hizb_number)
             )""")
             c.execute('CREATE TABLE IF NOT EXISTS completed_hizb (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER, user_id INTEGER, hizb_number INTEGER, khatma_id TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)')
+            columns = {row[1] for row in c.execute("PRAGMA table_info(khatmas)")}
+            if "rotation_started" not in columns:
+                c.execute("ALTER TABLE khatmas ADD COLUMN rotation_started INTEGER DEFAULT 0")
+                c.execute(
+                    "UPDATE khatmas SET rotation_started = 1 "
+                    "WHERE mode = 'rotation' AND (COALESCE(current_round, 0) > 0 "
+                    "OR EXISTS (SELECT 1 FROM hizb_assignments a WHERE a.khatma_id = khatmas.id) "
+                    "OR EXISTS (SELECT 1 FROM completed_hizb c WHERE c.khatma_id = khatmas.id))"
+                )
             c.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT, value TEXT, khatma_id TEXT, PRIMARY KEY (key, khatma_id))')
             c.execute('CREATE TABLE IF NOT EXISTS intentions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, text TEXT, timestamp REAL, khatma_id TEXT)')
 
@@ -195,22 +211,14 @@ class DatabaseManager:
                 details TEXT,
                 UNIQUE(khatma_id, round_number)
             )''')
+            c.execute('''CREATE TABLE IF NOT EXISTS rotation_plans (
+                khatma_id TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                details TEXT NOT NULL,
+                PRIMARY KEY (khatma_id, round_number, user_id)
+            )''')
             
-            # One completion per (khatma, user, hizb, round). Clean up legacy
-            # duplicates first so the unique index can be created safely.
-            try:
-                c.execute(
-                    "DELETE FROM completed_hizb WHERE id NOT IN ("
-                    "SELECT MIN(id) FROM completed_hizb "
-                    "GROUP BY COALESCE(khatma_id, ''), user_id, hizb_number, COALESCE(round_number, 1))"
-                )
-                c.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_completed_unique "
-                    "ON completed_hizb(COALESCE(khatma_id, ''), user_id, hizb_number, COALESCE(round_number, 1))"
-                )
-            except Exception as e:
-                print(f"WARNING: completed_hizb unique index skipped: {e}", flush=True)
-
             # --- Migrations for existing tables ---
             try:
                 c.execute("ALTER TABLE users ADD COLUMN khatma_id TEXT")
@@ -254,6 +262,16 @@ class DatabaseManager:
             try:
                 c.execute("ALTER TABLE completed_hizb ADD COLUMN round_number INTEGER DEFAULT 1")
             except: pass
+            # One completion per reader and round.
+            c.execute(
+                "DELETE FROM completed_hizb WHERE id NOT IN ("
+                "SELECT MIN(id) FROM completed_hizb "
+                "GROUP BY COALESCE(khatma_id, ''), user_id, hizb_number, COALESCE(round_number, 1))"
+            )
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_completed_unique "
+                "ON completed_hizb(COALESCE(khatma_id, ''), user_id, hizb_number, COALESCE(round_number, 1))"
+            )
             # --------------------------------------
 
             # Migration: Ensure updated_at and last_update are numeric
@@ -1018,6 +1036,7 @@ class DatabaseManager:
     def assign_hizb(self, user_id, hizb, khatma_id=None):
         conn = self.get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             # Get user name for logging
             user_row = conn.execute("SELECT full_name FROM users WHERE id = ?", (int(user_id),)).fetchone()
             user_name = user_row[0] if user_row else f"User {user_id}"
@@ -1036,6 +1055,10 @@ class DatabaseManager:
             # Check availability
             row = conn.execute("SELECT user_id FROM hizb_assignments WHERE hizb_number = ? AND (khatma_id = ? OR group_id = ?)", (hizb, khatma_id, gid)).fetchone()
             if row: return False
+            if khatma_id and conn.execute(
+                    "SELECT 1 FROM completed_hizb WHERE khatma_id = ? AND hizb_number = ? "
+                    "AND COALESCE(round_number, 1) = ?", (khatma_id, hizb, round_no)).fetchone():
+                return False
             
             conn.execute("INSERT INTO hizb_assignments (group_id, user_id, hizb_number, khatma_id, round_number, timestamp) VALUES (?, ?, ?, ?, ?, datetime('now'))", 
                        (gid, int(user_id), int(hizb), khatma_id, round_no))
@@ -1075,6 +1098,10 @@ class DatabaseManager:
             for hizb in hizbs:
                 # Check availability
                 row = conn.execute("SELECT user_id FROM hizb_assignments WHERE hizb_number = ? AND khatma_id = ?", (hizb, khatma_id)).fetchone()
+                if not row and khatma_id:
+                    row = conn.execute(
+                        "SELECT 1 FROM completed_hizb WHERE khatma_id = ? AND hizb_number = ? "
+                        "AND COALESCE(round_number, 1) = ?", (khatma_id, hizb, round_no)).fetchone()
                 if not row:
                     conn.execute("INSERT INTO hizb_assignments (group_id, user_id, hizb_number, khatma_id, round_number, timestamp) VALUES (?, ?, ?, ?, ?, datetime('now'))", 
                                (gid, int(user_id), int(hizb), khatma_id, round_no))
@@ -1110,8 +1137,6 @@ class DatabaseManager:
                     "SELECT mode, current_round, rotation_finished FROM khatmas WHERE id = ?", (khatma_id,)
                 ).fetchone()
                 if mode_row and (mode_row[0] or "open") == "rotation":
-                    if int(mode_row[2] or 0):
-                        return False
                     rotation = True
                     round_no = int(mode_row[1] or 0) + 1
             
@@ -1182,6 +1207,7 @@ class DatabaseManager:
                 mode_row = conn.execute("SELECT mode FROM khatmas WHERE id = ?", (khatma_id,)).fetchone()
                 if mode_row and (mode_row[0] or "open") == "rotation":
                     conn.execute("DELETE FROM khatma_rounds WHERE khatma_id = ?", (khatma_id,))
+                    conn.execute("DELETE FROM rotation_plans WHERE khatma_id = ?", (khatma_id,))
                     conn.execute(
                         "UPDATE khatmas SET current_round = 0, last_eod_date = NULL, rotation_finished = 0, "
                         "rotation_start_date = ? WHERE id = ?",
@@ -1251,10 +1277,10 @@ class DatabaseManager:
             try:
                 per_person = max(1, min(60, int(rules.get("hizbs_per_person") or 2)))
                 rotation_step = max(1, min(60, int(rules.get("rotation_step") or per_person)))
-                rotation_days = max(1, min(365, int(rules.get("rotation_days") or 30)))
+                rotation_days = max(0, min(365, int(rules.get("rotation_days", 0))))
                 rotation_interval = max(1, min(365, int(rules.get("rotation_interval_days") or 1)))
             except (ValueError, TypeError):
-                per_person, rotation_step, rotation_days, rotation_interval = 2, 2, 30, 1
+                per_person, rotation_step, rotation_days, rotation_interval = 2, 2, 0, 1
             start_date = rules.get("rotation_start_date")
             if start_date:
                 parsed = self._parse_dt(start_date)
@@ -1262,7 +1288,7 @@ class DatabaseManager:
             eod_time = rules.get("eod_time") or "23:59"
             parsed_eod = self._parse_dt(eod_time, "%H:%M")
             eod_time = parsed_eod.strftime("%H:%M") if parsed_eod else "23:59"
-            auto_complete = 1 if str(rules.get("auto_complete_eod", 1)).lower() in ("1", "true", "yes", "on") else 0
+            auto_complete = 1 if str(rules.get("auto_complete_eod", 0)).lower() in ("1", "true", "yes", "on") else 0
             require_confirm = 1 if str(rules.get("require_eod_confirm", 0)).lower() in ("1", "true", "yes", "on") else 0
 
             conn.execute(
@@ -1395,14 +1421,21 @@ class DatabaseManager:
         "hizbs_per_person": 2,
         "rotation_step": 2,
         "rotation_start_date": None,
-        "rotation_days": 30,
+        "rotation_days": 0,
         "rotation_interval_days": 1,
         "eod_time": "23:59",
-        "auto_complete_eod": 1,
+        "auto_complete_eod": 0,
         "require_eod_confirm": 0,
         "current_round": 0,
         "last_eod_date": None,
         "rotation_finished": 0,
+        "rotation_started": 0,
+        "rotation_priority": "larger",
+        "rotation_free_choice": "nearest",
+        "rotation_fallback": "repeat",
+        "rotation_read_mode": "completed",
+        "rotation_cycle_scope": "person",
+        "rotation_count_timing": "next",
     }
 
     def _parse_dt(self, value, fmt=None):
@@ -1418,38 +1451,49 @@ class DatabaseManager:
                 continue
         return None
 
-    def get_khatma_rules(self, khatma_id):
+    def get_khatma_rules(self, khatma_id, conn=None):
         """Return the custom rules for a khatma, with safe defaults."""
         if not khatma_id:
             return dict(self.ROTATION_DEFAULTS)
-        conn = self.get_connection()
+        own_conn = conn is None
+        if own_conn:
+            conn = self.get_connection()
         try:
             row = conn.execute(
                 "SELECT mode, hizbs_per_person, rotation_step, rotation_start_date, rotation_days, "
                 "rotation_interval_days, eod_time, auto_complete_eod, require_eod_confirm, "
-                "current_round, last_eod_date, rotation_finished "
+                "current_round, last_eod_date, rotation_finished, rotation_started, "
+                "rotation_priority, rotation_free_choice, rotation_fallback, "
+                "rotation_read_mode, rotation_cycle_scope, rotation_count_timing "
                 "FROM khatmas WHERE id = ?", (khatma_id,)
             ).fetchone()
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
         if not row:
             return dict(self.ROTATION_DEFAULTS)
 
         keys = ["mode", "hizbs_per_person", "rotation_step", "rotation_start_date",
                 "rotation_days", "rotation_interval_days", "eod_time", "auto_complete_eod",
-                "require_eod_confirm", "current_round", "last_eod_date", "rotation_finished"]
+                "require_eod_confirm", "current_round", "last_eod_date", "rotation_finished",
+                "rotation_started", "rotation_priority", "rotation_free_choice", "rotation_fallback",
+                "rotation_read_mode", "rotation_cycle_scope", "rotation_count_timing"]
         rules = dict(zip(keys, row))
         rules["mode"] = rules.get("mode") or "open"
         rules["hizbs_per_person"] = int(rules.get("hizbs_per_person") or 2)
         rules["rotation_step"] = int(rules.get("rotation_step") or rules["hizbs_per_person"])
-        rules["rotation_days"] = int(rules.get("rotation_days") or 30)
+        rules["rotation_days"] = int(rules["rotation_days"] if rules.get("rotation_days") is not None else 0)
         rules["rotation_interval_days"] = max(1, int(rules.get("rotation_interval_days") or 1))
         rules["eod_time"] = rules.get("eod_time") or "23:59"
         rules["auto_complete_eod"] = int(rules.get("auto_complete_eod") if rules.get("auto_complete_eod") is not None else 1)
         rules["require_eod_confirm"] = int(rules.get("require_eod_confirm") or 0)
         rules["current_round"] = int(rules.get("current_round") or 0)
         rules["rotation_finished"] = int(rules.get("rotation_finished") or 0)
+        rules["rotation_started"] = int(rules.get("rotation_started") or 0)
+        for key in ("rotation_priority", "rotation_free_choice", "rotation_fallback",
+                    "rotation_read_mode", "rotation_cycle_scope", "rotation_count_timing"):
+            rules[key] = rules.get(key) or self.ROTATION_DEFAULTS[key]
         return rules
 
     def update_khatma_rules(self, khatma_id, **kwargs):
@@ -1458,6 +1502,8 @@ class DatabaseManager:
             "mode", "hizbs_per_person", "rotation_step", "rotation_start_date",
             "rotation_days", "rotation_interval_days", "eod_time", "auto_complete_eod",
             "require_eod_confirm", "current_round", "last_eod_date", "rotation_finished",
+            "rotation_priority", "rotation_free_choice", "rotation_fallback",
+            "rotation_read_mode", "rotation_cycle_scope", "rotation_count_timing",
         }
         clean = {}
         for key, value in kwargs.items():
@@ -1465,13 +1511,21 @@ class DatabaseManager:
                 continue
             if key in ("hizbs_per_person", "rotation_step", "rotation_days", "rotation_interval_days"):
                 try:
-                    value = max(1, min(365, int(value)))
+                    value = max(0 if key == "rotation_days" else 1, min(365, int(value)))
                 except (ValueError, TypeError):
                     continue
             if key in ("auto_complete_eod", "require_eod_confirm", "rotation_finished"):
                 value = 1 if str(value).lower() in ("1", "true", "yes", "on") else 0
             if key == "mode" and value not in ("open", "rotation"):
                 continue
+            choices = {"rotation_priority": ("larger", "list"),
+                       "rotation_free_choice": ("nearest", "lowest"),
+                       "rotation_fallback": ("repeat", "skip"),
+                       "rotation_read_mode": ("completed", "assigned"),
+                       "rotation_cycle_scope": ("person", "group"),
+                       "rotation_count_timing": ("next", "immediate")}
+            if key in choices and value not in choices[key]:
+                raise ValueError(f"Invalid {key}")
             if key == "eod_time":
                 parsed = self._parse_dt(value, "%H:%M")
                 if not parsed:
@@ -1487,6 +1541,23 @@ class DatabaseManager:
 
         conn = self.get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT mode, hizbs_per_person FROM khatmas WHERE id = ?",
+                                   (khatma_id,)).fetchone()
+            policy = conn.execute(
+                "SELECT rotation_started, rotation_read_mode, rotation_cycle_scope FROM khatmas WHERE id = ?",
+                (khatma_id,)).fetchone()
+            if policy and policy[0]:
+                for key, existing in (("rotation_read_mode", policy[1]), ("rotation_cycle_scope", policy[2])):
+                    if key in clean and clean[key] != existing:
+                        raise ValueError("لا يمكن تغيير طريقة احتساب الختمة بعد بدء التدوير")
+            if current and clean.get("mode", current[0]) == "rotation":
+                default_per = int(clean.get("hizbs_per_person", current[1]) or 2)
+                total = conn.execute(
+                    "SELECT COALESCE(SUM(COALESCE(hizbs_per_person, ?)), 0) FROM khatma_members "
+                    "WHERE khatma_id = ? AND is_active = 1", (default_per, khatma_id)).fetchone()[0]
+                if total > TOTAL_HIZBS:
+                    raise ValueError("مجموع أحزاب المشاركين يتجاوز 60")
             sets = ", ".join(f"{key} = ?" for key in clean)
             conn.execute(f"UPDATE khatmas SET {sets}, updated_at = ? WHERE id = ?",
                          list(clean.values()) + [time.time(), khatma_id])
@@ -1505,6 +1576,7 @@ class DatabaseManager:
         """Ensure every user of the khatma has a stable member seat."""
         conn = self.get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             users = conn.execute(
                 "SELECT id FROM users WHERE khatma_id = ? ORDER BY full_name COLLATE NOCASE", (khatma_id,)
             ).fetchall()
@@ -1514,20 +1586,34 @@ class DatabaseManager:
             max_slot = conn.execute(
                 "SELECT COALESCE(MAX(slot), -1) FROM khatma_members WHERE khatma_id = ?", (khatma_id,)
             ).fetchone()[0]
+            row = conn.execute("SELECT mode, hizbs_per_person, rotation_started FROM khatmas WHERE id = ?",
+                               (khatma_id,)).fetchone()
+            default_per = int((row[1] if row else None) or 2)
+            total = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(hizbs_per_person, ?)), 0) FROM khatma_members "
+                "WHERE khatma_id = ? AND is_active = 1", (default_per, khatma_id)
+            ).fetchone()[0]
             for (uid,) in users:
                 if int(uid) in existing:
                     continue
                 max_slot += 1
+                quota = int(per_person or default_per)
+                active = not row or row[0] != "rotation" or (
+                    not row[2] and total + quota <= TOTAL_HIZBS)
                 conn.execute(
                     "INSERT OR IGNORE INTO khatma_members (khatma_id, user_id, slot, hizbs_per_person, is_active) "
-                    "VALUES (?, ?, ?, ?, 1)", (khatma_id, int(uid), max_slot, per_person)
+                    "VALUES (?, ?, ?, ?, ?)", (khatma_id, int(uid), max_slot, per_person, int(active))
                 )
+                if active:
+                    total += quota
             conn.commit()
         finally:
             conn.close()
 
-    def get_khatma_members(self, khatma_id):
-        conn = self.get_connection()
+    def get_khatma_members(self, khatma_id, conn=None):
+        own_conn = conn is None
+        if own_conn:
+            conn = self.get_connection()
         try:
             rows = conn.execute(
                 "SELECT km.user_id, km.slot, km.hizbs_per_person, km.is_active, u.full_name "
@@ -1540,7 +1626,8 @@ class DatabaseManager:
                 "name": r[4] or f"User {r[0]}"
             } for r in rows]
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
     def get_member_uid_by_name(self, khatma_id, name):
         """Return the user id in this khatma whose name matches (normalized)."""
@@ -1574,6 +1661,12 @@ class DatabaseManager:
     def update_khatma_member(self, khatma_id, user_id, is_active=None, per_person=None, slot=None):
         conn = self.get_connection()
         try:
+            if per_person is not None and not 1 <= int(per_person) <= TOTAL_HIZBS:
+                raise ValueError("يجب أن يكون نصيب المشارك بين 1 و60")
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM users WHERE id = ? AND khatma_id = ?",
+                                (int(user_id), khatma_id)).fetchone():
+                raise ValueError("المشارك غير موجود")
             exists = conn.execute(
                 "SELECT 1 FROM khatma_members WHERE khatma_id = ? AND user_id = ?",
                 (khatma_id, int(user_id))
@@ -1596,12 +1689,33 @@ class DatabaseManager:
                              (1 if is_active else 0, khatma_id, int(user_id)))
             if per_person is not None:
                 conn.execute("UPDATE khatma_members SET hizbs_per_person = ? WHERE khatma_id = ? AND user_id = ?",
-                             (max(1, min(60, int(per_person))), khatma_id, int(user_id)))
+                             (int(per_person), khatma_id, int(user_id)))
             if slot is not None:
                 conn.execute("UPDATE khatma_members SET slot = ? WHERE khatma_id = ? AND user_id = ?",
                              (int(slot), khatma_id, int(user_id)))
+            row = conn.execute(
+                "SELECT mode, hizbs_per_person FROM khatmas WHERE id = ?", (khatma_id,)
+            ).fetchone()
+            if row and row[0] == "rotation":
+                total = conn.execute(
+                    "SELECT COALESCE(SUM(COALESCE(hizbs_per_person, ?)), 0) "
+                    "FROM khatma_members WHERE khatma_id = ? AND is_active = 1",
+                    (int(row[1] or 2), khatma_id)
+                ).fetchone()[0]
+                if total > TOTAL_HIZBS:
+                    raise ValueError("مجموع أحزاب المشاركين يتجاوز 60")
+                timing = conn.execute(
+                    "SELECT rotation_started, rotation_count_timing, current_round, rotation_finished "
+                    "FROM khatmas WHERE id = ?",
+                    (khatma_id,)).fetchone()
+                if per_person is not None and timing[0] and timing[1] == "immediate" and not timing[3]:
+                    self.adjust_rotation_member(conn, khatma_id, int(user_id), int(per_person),
+                                                int(timing[2] or 0) + 1)
             conn.commit(); self.bump_khatma(khatma_id)
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -1640,61 +1754,253 @@ class DatabaseManager:
         self.sync_khatma_members(khatma_id, per_person)
         return uids
 
-    def assign_rotation_round(self, khatma_id, round_number=None):
-        """Assign hizbs for one rotation round.
+    def rotation_progress(self, conn, khatma_id, before_round=None):
+        """Rebuild personal cycles and outstanding catch-up requests from history."""
+        policy = conn.execute(
+            "SELECT rotation_read_mode, rotation_cycle_scope FROM khatmas WHERE id = ?", (khatma_id,)
+        ).fetchone()
+        read_mode, cycle_scope = policy if policy else ("completed", "person")
+        completed = {}
+        sql = ("SELECT user_id, hizb_number, COALESCE(round_number, 1) FROM completed_hizb "
+               "WHERE khatma_id = ?")
+        args = [khatma_id]
+        if before_round is not None:
+            sql += " AND COALESCE(round_number, 1) < ?"
+            args.append(before_round)
+        sql += " ORDER BY COALESCE(round_number, 1), id"
+        for uid, hizb, rnd in conn.execute(sql, args):
+            completed.setdefault(int(rnd), []).append((int(uid), int(hizb)))
+        plans = {}
+        for rnd, uid, details in conn.execute(
+                "SELECT round_number, user_id, details FROM rotation_plans "
+                "WHERE khatma_id = ? ORDER BY round_number", (khatma_id,)):
+            if before_round is None or rnd < before_round:
+                plans.setdefault(int(rnd), {})[int(uid)] = json.loads(details)
+        extra_assigned = {}
+        for rnd, details in conn.execute(
+                "SELECT round_number, details FROM khatma_rounds WHERE khatma_id = ?", (khatma_id,)):
+            if before_round is not None and rnd >= before_round:
+                continue
+            snapshot = json.loads(details or "{}")
+            extra_assigned[int(rnd)] = [tuple(map(int, pair)) for pair in (
+                snapshot.get("assignments", []) + snapshot.get("completed", []))]
+        if before_round is None:
+            row = conn.execute("SELECT current_round, rotation_started FROM khatmas WHERE id = ?",
+                               (khatma_id,)).fetchone()
+            if row and row[1]:
+                rnd = int(row[0] or 0) + 1
+                extra_assigned[rnd] = [(int(uid), int(h)) for uid, h in conn.execute(
+                    "SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?", (khatma_id,))]
+        state = {}
+        for rnd in sorted(set(completed) | set(plans) | set(extra_assigned)):
+            assigned_this_round = set()
+            for uid, plan in plans.get(rnd, {}).items():
+                s = state.setdefault(uid, {"read": set(), "cycles": 0, "waiting": {}, "cursor": None})
+                s["cursor"] = plan["next_cursor"]
+                for h in plan.get("blocked", []):
+                    if h not in s["read"]:
+                        s["waiting"].setdefault(h, rnd)
+                assignments = plan.get("ever_assigned", plan.get("assigned", [])) if read_mode == "assigned" else plan.get("assigned", [])
+                for h in assignments:
+                    assigned_this_round.add((uid, h))
+                    if read_mode == "assigned":
+                        s["read"].add(h)
+                        s["waiting"].pop(h, None)
+                        if cycle_scope == "person" and len(s["read"]) == TOTAL_HIZBS:
+                            s["cycles"] += 1
+                            s["read"].clear()
+                            s["waiting"].clear()
+                    elif h not in s["read"]:
+                        s["waiting"].setdefault(h, rnd)
+            for uid, h in extra_assigned.get(rnd, []):
+                if (uid, h) in assigned_this_round:
+                    continue
+                assigned_this_round.add((uid, h))
+                s = state.setdefault(uid, {"read": set(), "cycles": 0, "waiting": {}, "cursor": None})
+                if read_mode == "assigned":
+                    s["read"].add(h)
+                    s["waiting"].pop(h, None)
+                    if cycle_scope == "person" and len(s["read"]) == TOTAL_HIZBS:
+                        s["cycles"] += 1
+                        s["read"].clear()
+                        s["waiting"].clear()
+                elif h not in s["read"]:
+                    s["waiting"].setdefault(h, rnd)
+            for uid, h in completed.get(rnd, []):
+                if read_mode == "assigned" and (uid, h) in assigned_this_round:
+                    continue
+                s = state.setdefault(uid, {"read": set(), "cycles": 0, "waiting": {}, "cursor": None})
+                s["read"].add(h)
+                s["waiting"].pop(h, None)
+                if cycle_scope == "person" and len(s["read"]) == TOTAL_HIZBS:
+                    s["cycles"] += 1
+                    s["read"].clear()
+                    s["waiting"].clear()
+            round_members = set(plans.get(rnd, {}))
+            if (cycle_scope == "group" and round_members
+                    and all(len(state[uid]["read"]) == TOTAL_HIZBS for uid in round_members)):
+                for uid in round_members:
+                    state[uid]["cycles"] += 1
+                    state[uid]["read"].clear()
+                    state[uid]["waiting"].clear()
+        return state
 
-        Each member owns a contiguous block of seats. Every round the whole
-        seat map shifts by `rotation_step`, so with 30 members x 2 hizbs and
-        step=2 all 60 hizbs are covered every round and each member reads the
-        full Quran after 30 rounds.
-        """
-        rules = self.get_khatma_rules(khatma_id)
-        round_number = int(round_number or (int(rules.get("current_round") or 0) + 1))
-        members = [m for m in self.get_khatma_members(khatma_id) if int(m.get("is_active") or 0) == 1]
-        if not members:
-            return []
-
-        step = max(1, int(rules.get("rotation_step") or rules.get("hizbs_per_person") or 1))
-        default_per = max(1, int(rules.get("hizbs_per_person") or 1))
-        round_index = max(0, round_number - 1)
-
-        seat = 0
-        pairs = []
-        for member in members:
-            per = max(1, int(member.get("hizbs_per_person") or default_per))
-            for _ in range(per):
-                hizb = ((seat + round_index * step) % TOTAL_HIZBS) + 1
-                pairs.append((member["user_id"], hizb))
-                seat += 1
-
-        conn = self.get_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            booked = []
-            for uid, hizb in pairs:
-                taken = conn.execute(
-                    "SELECT user_id FROM hizb_assignments WHERE khatma_id = ? AND hizb_number = ?",
-                    (khatma_id, hizb)
-                ).fetchone()
-                if not taken:
-                    taken = conn.execute(
-                        "SELECT 1 FROM completed_hizb WHERE khatma_id = ? AND hizb_number = ? "
-                        "AND COALESCE(round_number, 1) = ?",
-                        (khatma_id, hizb, round_number)
-                    ).fetchone()
-                if taken:
+    def adjust_rotation_member(self, conn, khatma_id, uid, quota, round_number):
+        """Adjust only uncompleted work without taking another reader's assignments."""
+        row = conn.execute(
+            "SELECT details FROM rotation_plans WHERE khatma_id = ? AND round_number = ? AND user_id = ?",
+            (khatma_id, round_number, uid)).fetchone()
+        if not row:
+            return
+        plan = json.loads(row[0])
+        start = plan["wanted"][0]
+        wanted = [((start - 1 + i) % TOTAL_HIZBS) + 1 for i in range(quota)]
+        completed = {int(h) for (h,) in conn.execute(
+            "SELECT hizb_number FROM completed_hizb WHERE khatma_id = ? AND user_id = ? "
+            "AND COALESCE(round_number, 1) = ?", (khatma_id, uid, round_number))}
+        pending = {int(h) for (h,) in conn.execute(
+            "SELECT hizb_number FROM hizb_assignments WHERE khatma_id = ? AND user_id = ?", (khatma_id, uid))}
+        ordered = [h for h in plan["assigned"] if h in pending]
+        ordered += sorted(pending - set(ordered))
+        keep = set(ordered[:max(0, quota - len(completed))])
+        for h in pending - keep:
+            conn.execute("DELETE FROM hizb_assignments WHERE khatma_id = ? AND user_id = ? AND hizb_number = ?",
+                         (khatma_id, uid, h))
+        taken = {int(h) for (h,) in conn.execute(
+            "SELECT hizb_number FROM hizb_assignments WHERE khatma_id = ? UNION "
+            "SELECT hizb_number FROM completed_hizb WHERE khatma_id = ? AND COALESCE(round_number, 1) = ?",
+            (khatma_id, khatma_id, round_number))}
+        policy = conn.execute("SELECT rotation_free_choice, rotation_fallback FROM khatmas WHERE id = ?",
+                              (khatma_id,)).fetchone()
+        read = self.rotation_progress(conn, khatma_id, round_number).get(uid, {}).get("read", set())
+        next_cursor = ((start - 1 + quota) % TOTAL_HIZBS) + 1
+        fallback = ([((next_cursor - 1 + i) % TOTAL_HIZBS) + 1 for i in range(TOTAL_HIZBS)]
+                    if policy[0] == "nearest" else list(range(1, TOTAL_HIZBS + 1)))
+        candidates = wanted + fallback
+        for allow_repeat in (False, True):
+            if allow_repeat and policy[1] != "repeat":
+                break
+            for h in candidates:
+                if len(keep) + len(completed) >= quota:
+                    break
+                if h in taken or (not allow_repeat and h in read):
                     continue
                 conn.execute(
                     "INSERT INTO hizb_assignments (group_id, user_id, hizb_number, khatma_id, round_number, timestamp) "
-                    "VALUES (?, ?, ?, ?, ?, datetime('now'))",
-                    (khatma_id, int(uid), int(hizb), khatma_id, round_number)
-                )
-                booked.append([int(uid), int(hizb)])
-            conn.execute("UPDATE khatmas SET updated_at = ? WHERE id = ?", (time.time(), khatma_id))
-            conn.commit()
+                    "VALUES (?, ?, ?, ?, ?, datetime('now'))", (khatma_id, uid, h, khatma_id, round_number))
+                keep.add(h)
+                taken.add(h)
+        plan["wanted"] = wanted
+        plan["ever_assigned"] = list(dict.fromkeys(
+            plan.get("ever_assigned", plan.get("assigned", [])) + sorted(keep | completed)))
+        plan["assigned"] = sorted(keep | completed)
+        plan["blocked"] = [h for h in wanted if h in taken and h not in keep and h not in completed and h not in read]
+        plan["repeats"] = list(dict.fromkeys(plan.get("repeats", []) +
+                                             [h for h in plan["assigned"] if h in read]))
+        plan["next_cursor"] = next_cursor
+        conn.execute("UPDATE rotation_plans SET details = ? WHERE khatma_id = ? AND round_number = ? AND user_id = ?",
+                     (json.dumps(plan), khatma_id, round_number, uid))
+
+    def assign_rotation_round(self, khatma_id, round_number=None, conn=None):
+        """Allocate a round using completed personal history and oldest catch-up first."""
+        own_conn = conn is None
+        if own_conn:
+            conn = self.get_connection()
+        try:
+            if own_conn:
+                conn.execute("BEGIN IMMEDIATE")
+            rules = self.get_khatma_rules(khatma_id, conn=conn)
+            round_number = int(round_number or (rules["current_round"] + 1))
+            members = [m for m in self.get_khatma_members(khatma_id, conn=conn) if m["is_active"]]
+            total = sum(int(m["hizbs_per_person"] or rules["hizbs_per_person"]) for m in members)
+            if total > TOTAL_HIZBS:
+                raise ValueError("مجموع أحزاب المشاركين يتجاوز 60")
+            state = self.rotation_progress(conn, khatma_id, round_number)
+            existing = {}
+            for uid, h in conn.execute(
+                    "SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ? UNION "
+                    "SELECT user_id, hizb_number FROM completed_hizb WHERE khatma_id = ? "
+                    "AND COALESCE(round_number, 1) = ?", (khatma_id, khatma_id, round_number)):
+                existing.setdefault(int(uid), []).append(int(h))
+            taken = {int(r[0]) for r in conn.execute(
+                "SELECT hizb_number FROM hizb_assignments WHERE khatma_id = ? UNION "
+                "SELECT hizb_number FROM completed_hizb WHERE khatma_id = ? AND COALESCE(round_number, 1) = ?",
+                (khatma_id, khatma_id, round_number))}
+            work, seat = {}, 0
+            for m in members:
+                uid = m["user_id"]
+                per = int(m["hizbs_per_person"] or rules["hizbs_per_person"])
+                s = state.get(uid, {"read": set(), "waiting": {}, "cursor": None})
+                cursor = s["cursor"] if s["cursor"] is not None else seat + 1
+                wanted = [((cursor - 1 + i) % TOTAL_HIZBS) + 1 for i in range(per)]
+                work[uid] = {"member": m, "per": per, "state": s, "wanted": wanted,
+                             "assigned": existing.get(uid, []).copy(), "blocked": [],
+                             "next_cursor": ((cursor - 1 + per) % TOTAL_HIZBS) + 1}
+                seat += per
+
+            # Oldest blocked or unfinished reading is reserved before normal priority.
+            requests = sorted((age, item["member"]["slot"], uid, h)
+                              for uid, item in work.items()
+                              for h, age in item["state"]["waiting"].items()
+                              if h not in item["state"]["read"])
+            for _, _, uid, h in requests:
+                item = work[uid]
+                if h not in taken and len(item["assigned"]) < item["per"]:
+                    item["assigned"].append(h)
+                    taken.add(h)
+
+            ordered = sorted(work.items(), key=lambda pair: (
+                -pair[1]["per"] if rules["rotation_priority"] == "larger" else 0,
+                pair[1]["member"]["slot"]))
+            for uid, item in ordered:
+                read = item["state"]["read"]
+                for h in item["wanted"]:
+                    if h in taken and h not in item["assigned"] and h not in read:
+                        item["blocked"].append(h)
+                    if len(item["assigned"]) < item["per"] and h not in taken and h not in read:
+                        item["assigned"].append(h)
+                        taken.add(h)
+                start = item["next_cursor"]
+                candidates = ([((start - 1 + i) % TOTAL_HIZBS) + 1 for i in range(TOTAL_HIZBS)]
+                              if rules["rotation_free_choice"] == "nearest"
+                              else list(range(1, TOTAL_HIZBS + 1)))
+                for h in candidates:
+                    if len(item["assigned"]) >= item["per"]:
+                        break
+                    if h not in taken and h not in read:
+                        item["assigned"].append(h)
+                        taken.add(h)
+                for h in candidates if rules["rotation_fallback"] == "repeat" else []:
+                    if len(item["assigned"]) >= item["per"]:
+                        break
+                    if h not in taken:
+                        item["assigned"].append(h)
+                        taken.add(h)
+
+            booked = []
+            for uid, item in work.items():
+                plan = {key: item[key] for key in ("wanted", "assigned", "blocked", "next_cursor")}
+                plan["ever_assigned"] = list(item["assigned"])
+                plan["repeats"] = [h for h in item["assigned"] if h in item["state"]["read"]]
+                conn.execute("INSERT OR REPLACE INTO rotation_plans VALUES (?, ?, ?, ?)",
+                             (khatma_id, round_number, uid, json.dumps(plan)))
+                for h in item["assigned"]:
+                    if h in existing.get(uid, []):
+                        continue
+                    conn.execute(
+                        "INSERT INTO hizb_assignments (group_id, user_id, hizb_number, khatma_id, round_number, timestamp) "
+                        "VALUES (?, ?, ?, ?, ?, datetime('now'))", (khatma_id, uid, h, khatma_id, round_number))
+                    booked.append([uid, h])
+            if own_conn:
+                conn.commit()
             return booked
+        except Exception:
+            if own_conn:
+                conn.rollback()
+            raise
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
     def initialize_rotation(self, khatma_id, start_date=None, reset=True, user_ids=None, per_person=None):
         """Start (or restart) the rotation for a khatma."""
@@ -1705,9 +2011,31 @@ class DatabaseManager:
             start_date = datetime.date.today().isoformat()
 
         if user_ids is not None:
+            rules = self.get_khatma_rules(khatma_id)
+            quota = int(per_person or rules["hizbs_per_person"])
+            if not user_ids or len(set(user_ids)) * quota > TOTAL_HIZBS:
+                raise ValueError("مجموع أحزاب المشاركين يتجاوز 60 أو لا يوجد مشاركون")
+            conn = self.get_connection()
+            try:
+                placeholders = ",".join("?" for _ in user_ids)
+                found = conn.execute(
+                    f"SELECT COUNT(*) FROM users WHERE khatma_id = ? AND id IN ({placeholders})",
+                    [khatma_id] + user_ids).fetchone()[0]
+                if found != len(set(user_ids)):
+                    raise ValueError("المشارك غير موجود")
+            finally:
+                conn.close()
             self.set_khatma_members(khatma_id, user_ids, per_person)
         else:
             self.sync_khatma_members(khatma_id, per_person)
+
+        rules = self.get_khatma_rules(khatma_id)
+        members = [m for m in self.get_khatma_members(khatma_id) if m["is_active"]]
+        if not members:
+            raise ValueError("أضف مشاركاً نشطاً واحداً على الأقل قبل بدء التدوير")
+        total = sum(int(m["hizbs_per_person"] or rules["hizbs_per_person"]) for m in members)
+        if total > TOTAL_HIZBS:
+            raise ValueError("مجموع أحزاب المشاركين يتجاوز 60")
 
         conn = self.get_connection()
         try:
@@ -1716,23 +2044,24 @@ class DatabaseManager:
                 conn.execute("DELETE FROM hizb_assignments WHERE khatma_id = ?", (khatma_id,))
                 conn.execute("DELETE FROM completed_hizb WHERE khatma_id = ?", (khatma_id,))
                 conn.execute("DELETE FROM khatma_rounds WHERE khatma_id = ?", (khatma_id,))
+                conn.execute("DELETE FROM rotation_plans WHERE khatma_id = ?", (khatma_id,))
             conn.execute(
                 "UPDATE khatmas SET mode = 'rotation', rotation_start_date = ?, current_round = 0, "
-                "last_eod_date = NULL, rotation_finished = 0, updated_at = ? WHERE id = ?",
+                "last_eod_date = NULL, rotation_finished = 0, rotation_started = 1, updated_at = ? WHERE id = ?",
                 (start_date, time.time(), khatma_id)
             )
             if per_person is not None:
                 conn.execute("UPDATE khatmas SET hizbs_per_person = ? WHERE id = ?",
                              (max(1, min(60, int(per_person))), khatma_id))
+            booked = self.assign_rotation_round(khatma_id, 1, conn=conn)
             conn.commit()
         finally:
             conn.close()
 
-        booked = self.assign_rotation_round(khatma_id, 1)
         self.log_activity(khatma_id, None, "النظام", "rotation_started", None,
                           f"بدأت الختمة الدوارة من {start_date}")
         return {"start_date": start_date, "assigned": booked,
-                "members": len(self.get_khatma_members(khatma_id))}
+                "members": sum(1 for m in self.get_khatma_members(khatma_id) if m["is_active"])}
 
     def close_round(self, khatma_id, closed_by=None, auto=False, complete_pending=None):
         """Close the current rotation round, snapshot it, and start the next."""
@@ -1741,18 +2070,22 @@ class DatabaseManager:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT mode, current_round, rotation_days, auto_complete_eod, rotation_start_date, "
-                "rotation_interval_days "
+                "rotation_interval_days, rotation_started, rotation_finished "
                 "FROM khatmas WHERE id = ?", (khatma_id,)
             ).fetchone()
             if not row or (row[0] or "open") != "rotation":
                 conn.rollback()
                 return None
+            if not row[6]:
+                raise ValueError("يجب بدء التدوير قبل إغلاق الدورة")
+            if row[7]:
+                raise ValueError("التدوير متوقف")
 
             current_round = int(row[1] or 0)
-            rotation_days = int(row[2] or 30)
+            rotation_days = int(row[2] or 0)
             interval = max(1, int(row[5] or 1))
             round_number = current_round + 1
-            if round_number > rotation_days:
+            if rotation_days and round_number > rotation_days:
                 conn.rollback()
                 return {"round": current_round, "finished": True, "completed": 0}
 
@@ -1806,12 +2139,15 @@ class DatabaseManager:
                 (khatma_id, round_number, round_date, closed_by, 1 if auto else 0, json.dumps(snapshot, ensure_ascii=False))
             )
 
-            finished = 1 if round_number >= rotation_days else 0
+            finished = 1 if rotation_days and round_number >= rotation_days else 0
+            group_complete = len({h for _, h in completed_pairs}) == TOTAL_HIZBS
             conn.execute(
-                "UPDATE khatmas SET current_round = ?, total_khatmas = COALESCE(total_khatmas, 0) + 1, "
+                "UPDATE khatmas SET current_round = ?, total_khatmas = COALESCE(total_khatmas, 0) + ?, "
                 "last_eod_date = ?, rotation_finished = ?, updated_at = ? WHERE id = ?",
-                (round_number, round_date, finished, time.time(), khatma_id)
+                (round_number, int(group_complete), round_date, finished, time.time(), khatma_id)
             )
+            if not finished:
+                self.assign_rotation_round(khatma_id, round_number + 1, conn=conn)
             conn.commit()
         except Exception:
             try: conn.rollback()
@@ -1819,9 +2155,6 @@ class DatabaseManager:
             raise
         finally:
             conn.close()
-
-        if not finished:
-            self.assign_rotation_round(khatma_id, round_number + 1)
 
         self.log_activity(
             khatma_id, closed_by, "admin" if closed_by else "النظام",
@@ -1899,6 +2232,8 @@ class DatabaseManager:
                 "DELETE FROM khatma_rounds WHERE khatma_id = ? AND round_number = ?",
                 (khatma_id, current)
             )
+            conn.execute("DELETE FROM rotation_plans WHERE khatma_id = ? AND round_number > ?",
+                         (khatma_id, current))
             prev = conn.execute(
                 "SELECT round_date FROM khatma_rounds WHERE khatma_id = ? "
                 "ORDER BY round_number DESC LIMIT 1", (khatma_id,)
@@ -1907,8 +2242,10 @@ class DatabaseManager:
 
             conn.execute(
                 "UPDATE khatmas SET current_round = ?, rotation_finished = 0, last_eod_date = ?, "
-                "total_khatmas = MAX(0, COALESCE(total_khatmas, 0) - 1), updated_at = ? WHERE id = ?",
-                (current - 1, last_eod, time.time(), khatma_id)
+                "total_khatmas = MAX(0, COALESCE(total_khatmas, 0) - ?), updated_at = ? WHERE id = ?",
+                (current - 1, last_eod,
+                 int(len({int(h) for _, h in snapshot.get("completed", [])}) == TOTAL_HIZBS),
+                 time.time(), khatma_id)
             )
             conn.commit()
         except Exception:
@@ -1928,73 +2265,64 @@ class DatabaseManager:
                 "restored_completed": len(completed_before)}
 
     def get_rotation_schedule(self, khatma_id):
-        """Planned reader → hizb schedule for every round, without writing to the DB."""
+        """Return recorded rounds and personal progress; future rounds depend on completion."""
         rules = self.get_khatma_rules(khatma_id)
         if rules.get("mode") != "rotation":
             return {"mode": "open"}
-
-        members = [m for m in self.get_khatma_members(khatma_id)
-                   if int(m.get("is_active") or 0) == 1]
-        step = max(1, int(rules.get("rotation_step") or rules.get("hizbs_per_person") or 1))
-        default_per = max(1, int(rules.get("hizbs_per_person") or 1))
-        total_rounds = max(1, int(rules.get("rotation_days") or 30))
-        interval = max(1, int(rules.get("rotation_interval_days") or 1))
-        start_date = rules.get("rotation_start_date")
-        start = self._parse_dt(start_date, "%Y-%m-%d")
-
-        seats = []
-        for m in members:
-            per = max(1, int(m.get("hizbs_per_person") or default_per))
-            seats.append({
-                "uid": m.get("user_id"),
-                "name": m.get("name") or m.get("full_name") or str(m.get("user_id")),
-                "per": per,
-            })
-
-        rounds = []
-        member_totals = {s["uid"]: 0 for s in seats}
-        for rnd in range(1, total_rounds + 1):
-            seat = 0
-            used = set()
-            entries = []
-            for s in seats:
-                hizbs = []
-                for _ in range(s["per"]):
-                    hizb = ((seat + (rnd - 1) * step) % TOTAL_HIZBS) + 1
-                    seat += 1
-                    if hizb in used:
-                        continue
-                    used.add(hizb)
-                    hizbs.append(hizb)
-                entries.append({"uid": s["uid"], "name": s["name"], "hizbs": hizbs})
-                if hizbs:
-                    member_totals[s["uid"]] = member_totals.get(s["uid"], 0) + len(hizbs)
-
-            start_d = None
-            end_d = None
-            if start:
-                start_d = (start.date() + datetime.timedelta(days=(rnd - 1) * interval)).isoformat()
-                end_d = (start.date() + datetime.timedelta(days=rnd * interval - 1)).isoformat()
-
-            rounds.append({
-                "round": rnd,
-                "start_date": start_d,
-                "end_date": end_d,
-                "coverage": len(used),
-                "entries": entries,
-            })
-
-        return {
-            "mode": "rotation",
-            "rotation_days": total_rounds,
-            "rotation_interval_days": interval,
-            "total_days": total_rounds * interval,
-            "rotation_step": step,
-            "hizbs_per_person": default_per,
-            "members": [{"uid": s["uid"], "name": s["name"], "per": s["per"],
-                         "total": member_totals.get(s["uid"], 0)} for s in seats],
-            "rounds": rounds,
-        }
+        members = self.get_khatma_members(khatma_id)
+        conn = self.get_connection()
+        try:
+            progress = self.rotation_progress(conn, khatma_id)
+            users = {int(uid): name for uid, name in conn.execute(
+                "SELECT id, full_name FROM users WHERE khatma_id = ?", (khatma_id,))}
+            plans = {(int(r), int(u)): json.loads(details) for r, u, details in conn.execute(
+                "SELECT round_number, user_id, details FROM rotation_plans WHERE khatma_id = ?",
+                (khatma_id,))}
+            plans_by_round = {}
+            for (rnd, uid), plan in plans.items():
+                plans_by_round.setdefault(rnd, []).append((uid, plan))
+            records = []
+            for rnd, date, details in conn.execute(
+                    "SELECT round_number, round_date, details FROM khatma_rounds "
+                    "WHERE khatma_id = ? ORDER BY round_number", (khatma_id,)):
+                snap = json.loads(details or "{}")
+                records.append((int(rnd), date, snap.get("assignments", []), snap.get("completed", []), True))
+            if rules["rotation_started"]:
+                rnd = rules["current_round"] + 1
+                assignments = conn.execute(
+                    "SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?", (khatma_id,)).fetchall()
+                completed = conn.execute(
+                    "SELECT user_id, hizb_number FROM completed_hizb WHERE khatma_id = ? "
+                    "AND COALESCE(round_number, 1) = ?", (khatma_id, rnd)).fetchall()
+                if assignments or completed or not rules["rotation_finished"]:
+                    records.append((rnd, None, assignments, completed, False))
+            rounds = []
+            for rnd, date, assignments, completed, closed in records:
+                entries = []
+                pairs = {(int(u), int(h)) for u, h in list(assignments) + list(completed)}
+                current_pairs = set(pairs)
+                for uid, plan in plans_by_round.get(rnd, []):
+                    pairs.update((uid, int(h)) for h in plan.get("ever_assigned", plan.get("assigned", [])))
+                for uid in sorted({u for u, _ in pairs}):
+                    hizbs = sorted(h for u, h in pairs if u == uid)
+                    done = sorted(int(h) for u, h in completed if int(u) == uid)
+                    repeats = plans.get((rnd, uid), {}).get("repeats", [])
+                    entries.append({"uid": uid, "name": users.get(uid, str(uid)), "hizbs": hizbs,
+                                    "completed": done, "repeats": repeats,
+                                    "withdrawn": [h for h in hizbs if (uid, h) not in current_pairs]})
+                rounds.append({"round": rnd, "start_date": date, "end_date": date,
+                               "coverage": len({int(h) for _, h in completed}),
+                               "closed": closed, "entries": entries})
+            return {"mode": "rotation", "rotation_days": rules["rotation_days"],
+                    "rotation_interval_days": rules["rotation_interval_days"],
+                    "members": [{"uid": m["user_id"], "name": m["name"],
+                                 "per": int(m["hizbs_per_person"] or rules["hizbs_per_person"]),
+                                 "total": len(progress.get(m["user_id"], {}).get("read", set())),
+                                 "cycles": progress.get(m["user_id"], {}).get("cycles", 0)}
+                                for m in members],
+                    "rounds": rounds}
+        finally:
+            conn.close()
 
     def _round_end(self, start_date, eod_time, round_number, interval=1):
         """Datetime at which the given round ends (last day of its interval, at eod_time)."""
@@ -2018,12 +2346,14 @@ class DatabaseManager:
             if khatma_id:
                 rows = conn.execute(
                     "SELECT id FROM khatmas WHERE id = ? AND mode = 'rotation' "
+                    "AND COALESCE(rotation_started, 0) = 1 "
                     "AND COALESCE(require_eod_confirm, 0) = 0 AND COALESCE(rotation_finished, 0) = 0",
                     (khatma_id,)
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT id FROM khatmas WHERE mode = 'rotation' "
+                    "AND COALESCE(rotation_started, 0) = 1 "
                     "AND COALESCE(require_eod_confirm, 0) = 0 AND COALESCE(rotation_finished, 0) = 0"
                 ).fetchall()
         finally:
@@ -2045,7 +2375,8 @@ class DatabaseManager:
             # A round lasts `interval` days; round N ends after N*interval-1 days.
             elapsed = (now - first_eod).total_seconds()
             due = max(0, int((elapsed + 86400) // (86400 * interval)))
-            due = min(due, int(rules.get("rotation_days") or 30))
+            if rules.get("rotation_days"):
+                due = min(due, int(rules["rotation_days"]))
             current = int(rules.get("current_round") or 0)
             closed = 0
             while current < due:
@@ -2069,7 +2400,7 @@ class DatabaseManager:
         start_date = rules.get("rotation_start_date") or now.date().isoformat()
         interval = max(1, int(rules.get("rotation_interval_days") or 1))
         current = int(rules.get("current_round") or 0)
-        rotation_days = int(rules.get("rotation_days") or 30)
+        rotation_days = int(rules.get("rotation_days") or 0)
         next_eod = self._round_end(start_date, rules.get("eod_time"), current + 1, interval)
         if next_eod < now and int(rules.get("require_eod_confirm") or 0) == 0:
             start = self._parse_dt(start_date, "%Y-%m-%d") or now
@@ -2078,9 +2409,10 @@ class DatabaseManager:
             first_eod = datetime.datetime.combine(start.date(), datetime.time(hour, minute))
             elapsed = (now - first_eod).total_seconds()
             due = max(0, int((elapsed + 86400) // (86400 * interval)))
-            due = min(due, rotation_days)
+            if rotation_days:
+                due = min(due, rotation_days)
             next_eod = self._round_end(start_date, rules.get("eod_time"),
-                                       min(due + 1, rotation_days), interval)
+                                       min(due + 1, rotation_days) if rotation_days else due + 1, interval)
 
         return {
             "mode": "rotation",
@@ -2113,6 +2445,9 @@ class DatabaseManager:
                 "WHERE khatma_id = ? AND COALESCE(round_number, 1) = ? ORDER BY hizb_number",
                 (khatma_id, active_round)
             ).fetchall()
+            round_plans = {int(uid): json.loads(details) for uid, details in conn.execute(
+                "SELECT user_id, details FROM rotation_plans WHERE khatma_id = ? AND round_number = ?",
+                (khatma_id, active_round))}
             # Users with their per-round counts
             users = conn.execute(
                 "SELECT u.id, u.full_name, u.web_pin, "
@@ -2140,16 +2475,13 @@ class DatabaseManager:
             done_by_uid[int(_u)] = done_by_uid.get(int(_u), 0) + 1
         members_short, shortfall = [], 0
         quota_warnings = []
-        step = max(1, int(rules.get("rotation_step") or rules.get("hizbs_per_person") or 1))
         for member in members.values():
             if int(member.get("is_active") or 0) != 1:
                 continue
             target = max(1, int(member.get("hizbs_per_person") or rules.get("hizbs_per_person") or 1))
-            if target < step:
-                quota_warnings.append({
-                    "uid": int(member["user_id"]), "name": member.get("name"),
-                    "per_person": target, "step": step,
-                })
+            if rules["mode"] == "rotation" and rules["rotation_started"]:
+                plan = round_plans.get(int(member["user_id"]))
+                target = len(plan["wanted"]) if plan else 0
             have = active_by_uid.get(int(member["user_id"]), 0) + done_by_uid.get(int(member["user_id"]), 0)
             if have < target:
                 shortfall += target - have
@@ -2370,6 +2702,14 @@ class DatabaseManager:
                 "SELECT hizb_number FROM completed_hizb WHERE khatma_id = ? AND COALESCE(round_number, 1) = ?",
                 (khatma_id, round_number)
             ).fetchall()}
+            completed_by_uid = {}
+            for uid, count in conn.execute(
+                    "SELECT user_id, COUNT(*) FROM completed_hizb WHERE khatma_id = ? "
+                    "AND COALESCE(round_number, 1) = ? GROUP BY user_id", (khatma_id, round_number)):
+                completed_by_uid[int(uid)] = int(count)
+            round_plans = {int(uid): json.loads(details) for uid, details in conn.execute(
+                "SELECT user_id, details FROM rotation_plans WHERE khatma_id = ? AND round_number = ?",
+                (khatma_id, round_number))}
             free = [h for h in range(1, TOTAL_HIZBS + 1)
                     if h not in current and h not in completed]
 
@@ -2377,7 +2717,10 @@ class DatabaseManager:
             for member in members:
                 uid = int(member["user_id"])
                 target = max(1, int(member.get("hizbs_per_person") or default_per))
-                have = sum(1 for u in current.values() if u == uid)
+                if rules["mode"] == "rotation" and rules["rotation_started"]:
+                    plan = round_plans.get(uid)
+                    target = len(plan["wanted"]) if plan else 0
+                have = sum(1 for u in current.values() if u == uid) + completed_by_uid.get(uid, 0)
                 while have < target and free:
                     hizb = free.pop(0)
                     conn.execute(
@@ -2466,6 +2809,15 @@ def create_khatma_api():
     
     if not name:
         return jsonify({"error": "Missing required fields"}), 400
+    requested_rules = data.get("rules") if isinstance(data.get("rules"), dict) else {}
+    if requested_rules.get("mode") == "rotation":
+        try:
+            default_per = int(requested_rules.get("hizbs_per_person") or 2)
+            items = parse_participants(data.get("participants"))
+            if sum(per or default_per for _, per in items) > TOTAL_HIZBS:
+                return jsonify({"error": "مجموع أحزاب المشاركين يتجاوز 60"}), 400
+        except (ValueError, TypeError):
+            return jsonify({"error": "عدد الأحزاب غير صالح"}), 400
     
     try:
         # Format deadline to include time if only date is provided
@@ -2507,10 +2859,10 @@ def create_khatma_api():
                 "mode": data.get("mode", "open"),
                 "hizbs_per_person": data.get("hizbs_per_person", 2),
                 "rotation_step": data.get("rotation_step", 2),
-                "rotation_days": data.get("rotation_days", 30),
+                "rotation_days": data.get("rotation_days", 0),
                 "rotation_start_date": data.get("rotation_start_date"),
                 "eod_time": data.get("eod_time", "23:59"),
-                "auto_complete_eod": data.get("auto_complete_eod", 1),
+                "auto_complete_eod": data.get("auto_complete_eod", 0),
                 "require_eod_confirm": data.get("require_eod_confirm", 0),
             }
         
@@ -2529,30 +2881,15 @@ def create_khatma_api():
                 khatma_id, participant_names, rules.get("hizbs_per_person")
             )
             if rules.get("mode") == "rotation" and participant_uids:
-                db.initialize_rotation(
-                    khatma_id,
-                    start_date=rules.get("rotation_start_date"),
-                    reset=True,
-                    user_ids=participant_uids,
-                    per_person=rules.get("hizbs_per_person"),
-                )
-                # The organizer is not a reader unless their own name was pasted.
-                # This must happen after initialize_rotation(), which replaces members.
+                db.set_khatma_members(khatma_id, participant_uids, rules.get("hizbs_per_person"))
                 if admin_uid not in participant_uids:
                     db.update_khatma_member(khatma_id, admin_uid, is_active=0)
-
-                has_quotas = False
                 for name, per in participant_items:
                     if per is None:
                         continue
                     uid = db.get_member_uid_by_name(khatma_id, name)
                     if uid is not None:
                         db.update_khatma_member(khatma_id, uid, per_person=per)
-                        has_quotas = True
-                if has_quotas:
-                    db.rebalance_round(khatma_id)
-                rotation_started = True
-                assigned = db.get_status(khatma_id)[1]
 
         return jsonify({"success": True, "khatma_id": khatma_id, "admin_uid": admin_uid,
                         "mode": rules.get("mode", "open"),
@@ -2925,6 +3262,8 @@ def admin_rotation_start():
         )
         return jsonify({"success": True, "mode": "rotation", **result,
                         "rules": db.get_khatma_rules(khatma_id)})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
@@ -2960,6 +3299,18 @@ def admin_close_round():
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/admin/rotation/stop", methods=["POST"])
+def admin_rotation_stop():
+    d = request.get_json() or {}
+    if not _admin_auth_from_payload(d):
+        return jsonify({"error": "Unauthorized"}), 403
+    khatma_id = d.get("khatma_id")
+    if not khatma_id or not db.get_khatma_rules(khatma_id).get("rotation_started"):
+        return jsonify({"error": "التدوير لم يبدأ"}), 400
+    db.update_khatma_rules(khatma_id, rotation_finished=1)
+    return jsonify({"success": True})
 
 
 @app.route("/api/admin/round/undo", methods=["POST"])
@@ -3026,6 +3377,8 @@ def admin_update_rules():
         db.update_khatma_rules(khatma_id, **rules)
         return jsonify({"success": True, "rules": db.get_khatma_rules(khatma_id),
                         "eod": db.get_eod_status(khatma_id)})
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
@@ -3049,10 +3402,13 @@ def admin_update_member():
         )
         result = {"success": True}
         rules = db.get_khatma_rules(khatma_id)
-        started = int(rules.get("current_round") or 0) > 0 or db.get_status(khatma_id)[1] > 0
+        started = bool(rules.get("rotation_started"))
         if rules.get("mode") == "rotation" and started:
-            result.update(db.rebalance_round(khatma_id, only_uid=int(uid)))
+            result["next_round"] = not (d.get("per_person") is not None
+                                         and rules.get("rotation_count_timing") == "immediate")
         return jsonify(result)
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
@@ -3093,39 +3449,32 @@ def admin_add_members():
     rules = db.get_khatma_rules(khatma_id)
     per_person = d.get("per_person") or rules.get("hizbs_per_person")
     try:
+        existing = {db.normalize_arabic(m["name"]): m for m in db.get_khatma_members(khatma_id)}
+        if rules.get("mode") == "rotation":
+            total = sum(int(m["hizbs_per_person"] or rules["hizbs_per_person"])
+                        for m in existing.values() if m["is_active"])
+            for name, per in items:
+                member = existing.get(db.normalize_arabic(name))
+                if member and member["is_active"] and per is not None:
+                    total += per - int(member["hizbs_per_person"] or rules["hizbs_per_person"])
+                elif not member:
+                    total += int(per or per_person)
+            if total > TOTAL_HIZBS:
+                return jsonify({"error": "مجموع أحزاب المشاركين يتجاوز 60"}), 400
         uids = db.add_khatma_members_by_names(khatma_id, names, per_person)
         result = {"success": True, "added": len(uids), "names": len(names), "uids": uids,
                   "rotation": None, "assigned": 0, "unassigned_hizbs": []}
 
         # Optional per-person quotas (name: count syntax).
         for name, per in items:
-            if per is None:
-                continue
             uid = db.get_member_uid_by_name(khatma_id, name)
             if uid is not None:
-                db.update_khatma_member(khatma_id, uid, per_person=per)
+                is_new = db.normalize_arabic(name) not in existing
+                db.update_khatma_member(khatma_id, uid, per_person=per,
+                                        is_active=True if is_new else None)
 
-        if rules.get("mode") == "rotation" and uids:
-            current_round = int(rules.get("current_round") or 0)
-            active_count = db.get_status(khatma_id)[1]
-            if current_round == 0 and active_count == 0:
-                # Rotation has not started yet: start it now with everyone seated.
-                db.initialize_rotation(
-                    khatma_id,
-                    start_date=rules.get("rotation_start_date"),
-                    reset=False,
-                    per_person=per_person,
-                )
-                result["rotation"] = "started"
-                result["assigned"] = db.get_status(khatma_id)[1]
-            else:
-                assigned = 0
-                for uid in uids:
-                    info = db.rebalance_round(khatma_id, only_uid=uid)
-                    assigned += info.get("assigned", 0)
-                    result["unassigned_hizbs"] = info.get("unassigned_hizbs", [])
-                result["rotation"] = "advanced" if assigned else "round_full"
-                result["assigned"] = assigned
+        if rules.get("mode") == "rotation" and rules.get("rotation_started") and uids:
+            result["rotation"] = "next_round"
         return jsonify(result)
     except Exception as e:
         import traceback; traceback.print_exc()

@@ -1,5 +1,6 @@
 import builtins
 import importlib.util
+import json
 import os
 from pathlib import Path
 import socket
@@ -70,6 +71,238 @@ class StartupTests(unittest.TestCase):
     def test_retired_webhook_does_not_acknowledge_updates(self):
         response = self.client.post("/" + os.environ["BOT_TOKEN"], json={"update_id": 1})
         self.assertEqual(response.status_code, 405)
+
+    def test_rotation_waits_for_explicit_start_and_keeps_individual_counts(self):
+        response = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation", "rotation_start_date": "2020-01-01"},
+            "participants": "Alice: 3\nBob: 2",
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        kid = data["khatma_id"]
+        db = self.module.db
+        self.assertFalse(data["rotation_started"])
+        self.assertEqual(db.get_status(kid)[1], 0)
+        self.assertEqual(db.process_due_rounds(kid), [])
+        self.assertEqual(db.get_khatma_rules(kid)["current_round"], 0)
+
+        members = {m["name"]: m for m in db.get_khatma_members(kid)}
+        db.update_khatma_member(kid, members["Alice"]["user_id"], per_person=4)
+        db.initialize_rotation(kid)
+        board = db.get_khatma_assignment_board(kid)
+        counts = {u["name"]: u["active"] for u in board["users"]}
+        self.assertEqual(counts["Alice"], 4)
+        self.assertEqual(counts["Bob"], 2)
+        self.assertEqual(counts["Organizer"], 0)
+        response = self.client.post("/api/admin/member/update", json={
+            "khatma_id": kid, "admin_uid": data["admin_uid"], "admin_pin": "1234",
+            "uid": members["Alice"]["user_id"], "per_person": 5,
+        })
+        self.assertEqual(response.status_code, 200)
+        board = db.get_khatma_assignment_board(kid)
+        self.assertEqual(next(u["active"] for u in board["users"] if u["name"] == "Alice"), 4)
+
+    def test_rotation_rejects_excess_capacity_before_clearing_assignments(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"},
+            "participants": "Alice: 40\nBob: 20",
+        }).get_json()
+        kid = data["khatma_id"]
+        db = self.module.db
+        bob = next(m for m in db.get_khatma_members(kid) if m["name"] == "Bob")
+        with self.assertRaisesRegex(ValueError, "60"):
+            db.update_khatma_member(kid, bob["user_id"], per_person=30)
+        self.assertFalse(db.get_khatma_rules(kid)["rotation_started"])
+
+    def test_rotation_catchup_and_history_use_only_completed_reading(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation", "auto_complete_eod": 0},
+            "participants": "Alice: 10\nBob: 2",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        members = {m["name"]: m["user_id"] for m in db.get_khatma_members(kid)}
+        db.initialize_rotation(kid)
+
+        def assigned():
+            conn = db.get_connection()
+            try:
+                return {(int(u), int(h)) for u, h in conn.execute(
+                    "SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?", (kid,))}
+            finally:
+                conn.close()
+
+        def complete_all():
+            for uid, h in assigned():
+                self.assertTrue(db.mark_done(uid, h, kid))
+
+        complete_all()
+        db.close_round(kid, complete_pending=False)
+        second = assigned()
+        self.assertEqual({h for u, h in second if u == members["Alice"]}, set(range(11, 21)))
+        self.assertEqual({h for u, h in second if u == members["Bob"]}, {21, 22})
+        complete_all()
+        db.close_round(kid, complete_pending=False)
+        third = assigned()
+        self.assertEqual({h for u, h in third if u == members["Bob"]}, {13, 14})
+        history = db.get_rotation_schedule(kid)
+        self.assertEqual([r["coverage"] for r in history["rounds"]], [12, 12, 0])
+        self.assertEqual(next(m["total"] for m in history["members"] if m["name"] == "Bob"), 4)
+        conn = db.get_connection()
+        try:
+            self.assertEqual(conn.execute("SELECT total_khatmas FROM khatmas WHERE id = ?", (kid,)).fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def test_unfinished_assignment_is_offered_again(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation", "auto_complete_eod": 0},
+            "participants": "Alice: 2",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        db.initialize_rotation(kid)
+        db.close_round(kid, complete_pending=False)
+        conn = db.get_connection()
+        try:
+            actual = {h for (h,) in conn.execute(
+                "SELECT hizb_number FROM hizb_assignments WHERE khatma_id = ?", (kid,))}
+        finally:
+            conn.close()
+        self.assertEqual(actual, {1, 2})
+
+    def test_full_round_repeats_are_recorded_and_catchup_wins(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation", "auto_complete_eod": 0},
+            "participants": "Alice: 40\nBob: 20",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        bob = next(m["user_id"] for m in db.get_khatma_members(kid) if m["name"] == "Bob")
+        db.initialize_rotation(kid)
+        for _ in range(2):
+            conn = db.get_connection()
+            try:
+                pairs = conn.execute("SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?",
+                                     (kid,)).fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(len(pairs), 60)
+            for uid, h in pairs:
+                self.assertTrue(db.mark_done(uid, h, kid))
+            db.close_round(kid, complete_pending=False)
+        history = db.get_rotation_schedule(kid)
+        alice_round_two = next(e for e in history["rounds"][1]["entries"] if e["name"] == "Alice")
+        self.assertEqual(len(alice_round_two["repeats"]), 20)
+        conn = db.get_connection()
+        try:
+            bobs_reading = {h for (h,) in conn.execute(
+                "SELECT hizb_number FROM hizb_assignments WHERE khatma_id = ? AND user_id = ?", (kid, bob))}
+            count = conn.execute("SELECT total_khatmas FROM khatmas WHERE id = ?", (kid,)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(bobs_reading, set(range(1, 21)))
+        self.assertEqual(count, 2)
+
+    def test_fallback_skip_does_not_repeat(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation", "auto_complete_eod": 0},
+            "participants": "Alice: 40\nBob: 20",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        db.update_khatma_rules(kid, rotation_fallback="skip")
+        db.initialize_rotation(kid)
+        conn = db.get_connection()
+        try:
+            pairs = conn.execute("SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?",
+                                 (kid,)).fetchall()
+        finally:
+            conn.close()
+        for uid, h in pairs:
+            self.assertTrue(db.mark_done(uid, h, kid))
+        db.close_round(kid, complete_pending=False)
+        history = db.get_rotation_schedule(kid)
+        second = history["rounds"][1]
+        self.assertTrue(all(not e["repeats"] for e in second["entries"]))
+        self.assertLess(sum(len(e["hizbs"]) for e in second["entries"]), 60)
+
+    def test_immediate_count_change_preserves_completed_and_other_assignments(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"}, "participants": "Alice: 3\nBob: 2",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        members = {m["name"]: m["user_id"] for m in db.get_khatma_members(kid)}
+        db.update_khatma_rules(kid, rotation_count_timing="immediate")
+        db.initialize_rotation(kid)
+        self.assertTrue(db.mark_done(members["Alice"], 1, kid))
+        db.update_khatma_member(kid, members["Alice"], per_person=4)
+        conn = db.get_connection()
+        try:
+            pairs = {(uid, h) for uid, h in conn.execute(
+                "SELECT user_id, hizb_number FROM hizb_assignments WHERE khatma_id = ?", (kid,))}
+        finally:
+            conn.close()
+        self.assertEqual({h for u, h in pairs if u == members["Bob"]}, {4, 5})
+        self.assertEqual(len([h for u, h in pairs if u == members["Alice"]]), 3)
+        self.assertNotIn((members["Alice"], 1), pairs)
+
+    def test_assigned_progress_and_group_cycle(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"}, "participants": "Alice: 1\nBob: 1",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        members = {m["name"]: m["user_id"] for m in db.get_khatma_members(kid)}
+        db.update_khatma_rules(kid, rotation_read_mode="assigned", rotation_cycle_scope="group")
+        db.initialize_rotation(kid)
+        history = db.get_rotation_schedule(kid)
+        self.assertEqual(next(m["total"] for m in history["members"] if m["name"] == "Alice"), 1)
+        with self.assertRaises(ValueError):
+            db.update_khatma_rules(kid, rotation_read_mode="completed")
+
+    def test_group_cycle_waits_for_every_reader(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"}, "participants": "Alice: 1\nBob: 1",
+        }).get_json()
+        kid, db = data["khatma_id"], self.module.db
+        members = {m["name"]: m["user_id"] for m in db.get_khatma_members(kid)}
+        db.update_khatma_rules(kid, rotation_read_mode="assigned", rotation_cycle_scope="group")
+        conn = db.get_connection()
+        try:
+            for rnd in (1, 2):
+                for name in ("Alice", "Bob"):
+                    numbers = list(range(1, 61)) if (rnd, name) in ((1, "Alice"), (2, "Bob")) else []
+                    plan = {"assigned": numbers, "wanted": numbers, "blocked": [], "next_cursor": 1}
+                    conn.execute("INSERT INTO rotation_plans VALUES (?, ?, ?, ?)",
+                                 (kid, rnd, members[name], json.dumps(plan)))
+            conn.commit()
+            after_one = db.rotation_progress(conn, kid, before_round=2)
+            self.assertEqual(len(after_one[members["Alice"]]["read"]), 60)
+            self.assertEqual(after_one[members["Alice"]]["cycles"], 0)
+            after_two = db.rotation_progress(conn, kid)
+            self.assertEqual(after_two[members["Alice"]]["cycles"], 1)
+            self.assertEqual(after_two[members["Bob"]]["cycles"], 1)
+            self.assertEqual(len(after_two[members["Alice"]]["read"]), 0)
+        finally:
+            conn.close()
+
+    def test_adding_participants_over_capacity_is_rejected(self):
+        data = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"}, "participants": "Alice: 59",
+        }).get_json()
+        response = self.client.post("/api/admin/members/add", json={
+            "khatma_id": data["khatma_id"], "admin_uid": data["admin_uid"], "admin_pin": "1234",
+            "names": "Bob", "per_person": 2,
+        })
+        self.assertEqual(response.status_code, 400)
+        names = {m["name"] for m in self.module.db.get_khatma_members(data["khatma_id"])}
+        self.assertNotIn("Bob", names)
 
 
 if __name__ == "__main__":
