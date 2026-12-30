@@ -72,6 +72,82 @@ class StartupTests(unittest.TestCase):
         response = self.client.post("/" + os.environ["BOT_TOKEN"], json={"update_id": 1})
         self.assertEqual(response.status_code, 405)
 
+    def test_developer_deletion_removes_logs_and_plans_only_for_selected_khatmas(self):
+        db = self.module.db
+        conn = db.get_connection()
+        try:
+            for kid in ("single", "bulk", "keep"):
+                conn.execute("INSERT INTO khatmas (id, name) VALUES (?, ?)", (kid, kid))
+                conn.execute(
+                    "INSERT INTO activity_log (khatma_id, action) VALUES (?, ?)",
+                    (kid, "test"),
+                )
+                conn.execute(
+                    "INSERT INTO rotation_plans VALUES (?, ?, ?, ?)",
+                    (kid, 1, 1, "{}"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        headers = {"X-Dev-Key": self.module.DEV_ACCESS_KEY}
+        for path, payload in (
+            ("/api/dev/khatma/delete", {"khatma_id": "single"}),
+            ("/api/dev/khatmas/bulk_delete", {"ids": ["bulk"]}),
+        ):
+            response = self.client.post(path, json=payload, headers=headers)
+            self.assertEqual(response.status_code, 200)
+
+        conn = db.get_connection()
+        try:
+            for table in ("activity_log", "rotation_plans"):
+                with self.subTest(table=table):
+                    ids = conn.execute(f"SELECT khatma_id FROM {table}").fetchall()
+                    self.assertEqual(ids, [("keep",)])
+        finally:
+            conn.close()
+
+    def test_developer_filters_before_pagination_and_history_requires_auth(self):
+        db = self.module.db
+        conn = db.get_connection()
+        try:
+            for kid, updated in (("a", "2024-01-01 12:00:00"), ("b", 1893499200), ("c", 1893499200)):
+                conn.execute("INSERT INTO khatmas (id, name, updated_at) VALUES (?, ?, ?)", (kid, kid, updated))
+            for kid in ("b", "c"):
+                conn.execute("INSERT INTO completed_hizb (khatma_id, user_id, hizb_number) VALUES (?, 1, 1)", (kid,))
+            conn.execute("INSERT INTO activity_log (khatma_id, action) VALUES (?, ?)", ("b", "test"))
+            conn.commit()
+        finally:
+            conn.close()
+        headers = {"X-Dev-Key": self.module.DEV_ACCESS_KEY}
+        response = self.client.get(
+            "/api/dev/khatmas?limit=1&page=2&min_progress=1&active_since=2029-01-01&sort=name",
+            headers=headers,
+        )
+        self.assertEqual([k["id"] for k in response.get_json()["khatmas"]], ["c"])
+        self.assertEqual(self.client.get("/api/dev/khatma/history?khatma_id=b").status_code, 401)
+        history = self.client.get("/api/dev/khatma/history?khatma_id=b", headers=headers).get_json()
+        self.assertEqual([log["action"] for log in history["logs"]], ["test"])
+        self.assertEqual(history["schedule"]["mode"], "open")
+        self.assertEqual(self.client.get("/api/dev/khatma/history?khatma_id=missing", headers=headers).status_code, 404)
+
+    def test_developer_history_includes_rotation_assignments(self):
+        created = self.client.post("/api/khatma/create", json={
+            "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",
+            "rules": {"mode": "rotation"}, "participants": "Alice: 2",
+        }).get_json()
+        kid = created["khatma_id"]
+        self.module.db.initialize_rotation(kid)
+        response = self.client.get(
+            "/api/dev/khatma/history", query_string={"khatma_id": kid},
+            headers={"X-Dev-Key": self.module.DEV_ACCESS_KEY},
+        )
+        self.assertEqual(response.status_code, 200)
+        schedule = response.get_json()["schedule"]
+        self.assertEqual(schedule["mode"], "rotation")
+        alice = next(entry for entry in schedule["rounds"][0]["entries"] if entry["name"] == "Alice")
+        self.assertEqual(alice["hizbs"], [1, 2])
+
     def test_rotation_waits_for_explicit_start_and_keeps_individual_counts(self):
         response = self.client.post("/api/khatma/create", json={
             "name": "Rotation", "admin_name": "Organizer", "admin_pin": "1234",

@@ -29,6 +29,7 @@
             color: var(--text);
             min-height: 100vh;
         }
+        *, *::before, *::after { box-sizing: border-box; }
 
         ::-webkit-scrollbar {
             width: 8px;
@@ -297,6 +298,21 @@
             z-index: 99;
             box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
         }
+        .detail-layout { display: grid; grid-template-columns: 1fr 2fr; gap: 30px; }
+        .history-list { max-height: 240px; overflow-y: auto; padding-left: 20px; overflow-wrap: anywhere; }
+        .table-container { overflow-x: auto; }
+        table { min-width: 700px; }
+        #notice { position: fixed; top: 10px; right: 15px; z-index: 200; max-width: min(500px, 85vw); background: var(--surface); padding: 10px; border: 1px solid var(--border); border-radius: 6px; }
+        #notice.error { border-color: var(--damage); color: #fca5a5; }
+        @media (max-width: 700px) {
+            .header { padding: 12px 15px; gap: 10px; }
+            .stats-grid { grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 15px; }
+            .stat-card { padding: 10px; }
+            .stat-value { font-size: 1.4rem; }
+            .content { padding: 0 15px 20px; }
+            .detail-layout { grid-template-columns: 1fr; gap: 20px; }
+            #batch-bar { width: calc(100% - 30px); box-sizing: border-box; border-radius: 12px; padding: 10px; gap: 8px; }
+        }
     </style>
 </head>
 
@@ -318,6 +334,7 @@
             <button class="btn-sm" onclick="logout()" style="width:auto;">Logout</button>
         </header>
 
+        <div id="notice" class="hidden" role="status" aria-live="polite"></div>
         <div class="stats-grid">
             <div class="stat-card">
                 <div style="color:var(--text-muted); font-size:0.85rem;">TOTAL KHATMAS</div>
@@ -338,12 +355,20 @@
                 <div style="flex: 1; min-width: 200px;"><label>Search</label><input type="text" id="search-input"
                         placeholder="ID or Name..." onkeyup="if(event.key==='Enter') resetAndFetch()" style="margin:0;">
                 </div>
-                <div><label>Min Progress %</label><input type="number" id="filter-progress" placeholder="e.g. 50"
+                <div><label>Min Progress %</label><input type="number" id="filter-progress" min="0" max="100" step="1" placeholder="e.g. 50"
                         onkeyup="if(event.key==='Enter') resetAndFetch()"
                         style="margin:0; width: 100px; text-align: center;"></div>
                 <div><label>Active Since</label><input type="date" id="filter-date" onchange="resetAndFetch()"
                         style="margin:0; width: auto; color-scheme: dark;"></div>
+                <div><label for="sort-khatmas">Sort</label><select id="sort-khatmas" onchange="resetAndFetch()" style="margin:0;">
+                    <option value="updated">Recently updated</option>
+                    <option value="created">Recently created</option>
+                    <option value="name">Name</option>
+                    <option value="progress">Progress</option>
+                    <option value="users">Users</option>
+                </select></div>
                 <button class="btn-sm" onclick="resetAndFetch()" style="width: auto;">⚡ Apply</button>
+                <button class="btn-sm" onclick="clearFilters()" style="width: auto;">Clear filters</button>
             </div>
 
             <div class="table-container">
@@ -387,12 +412,14 @@
                 <button onclick="closeModal()"
                     style="background: none; border: none; font-size: 2rem; color: var(--text-muted); cursor: pointer; width: auto; padding: 0;">&times;</button>
             </div>
-            <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 30px;">
+            <div class="detail-layout">
                 <!-- Left: Settings -->
                 <div>
                     <h4
                         style="color: var(--primary); margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
                         ⚙️ Settings</h4>
+                    <a id="open-admin-link" target="_blank" rel="noopener noreferrer" style="color:var(--primary);">Open Khatma page ↗</a>
+                    <p style="font-size:0.8rem; color:var(--text-muted);">Sign in as the Khatma admin for rotation rules, rounds, participant and assignment controls.</p>
                     <label>Admin PIN (Master Key)</label>
                     <div style="display:flex; gap:10px;">
                         <input type="text" id="edit-admin-pin" style="text-align:center;">
@@ -451,6 +478,10 @@
                         style="background: var(--bg); border: 1px solid var(--border); border-radius: 6px; height: 300px; overflow-y: auto; padding: 10px;">
                         <ul id="user-list" style="list-style: none; padding: 0; margin: 0;"></ul>
                     </div>
+                    <h4>Rotation schedule</h4>
+                    <div id="rotation-history">Loading…</div>
+                    <h4>Recent activity <small>(latest 100)</small></h4>
+                    <ul id="activity-history" class="history-list"></ul>
                 </div>
             </div>
 
@@ -478,6 +509,37 @@
         let currentKhatmaId = null; let currentAdminUid = null;
         let isLoading = false; let hasMore = true;
         let selectedKhatmas = new Set();
+        let listVersion = 0;
+        let detailsVersion = 0;
+
+        function notice(message, error = false) {
+            const el = document.getElementById('notice');
+            el.textContent = message;
+            el.classList.toggle('error', error);
+            el.classList.remove('hidden');
+        }
+        async function api(url, options = {}) {
+            const res = await fetch(url, {
+                ...options,
+                headers: { 'X-Dev-Key': devKey, ...options.headers }
+            });
+            const data = await res.json().catch(() => { throw new Error(`Unexpected server response (${res.status})`); });
+            if (!res.ok || data.success === false) throw new Error(data.error || `Request failed (${res.status})`);
+            return data;
+        }
+        async function post(url, payload) {
+            return api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        }
+        async function runAction(action, success) {
+            try {
+                await action();
+                if (success) notice(success);
+                return true;
+            } catch (error) {
+                notice(error.message || 'Connection failed', true);
+                return false;
+            }
+        }
 
         // Selection Mode State
         let isSelectionMode = false;
@@ -503,34 +565,78 @@
         }
         function logout() { localStorage.removeItem('dev_key'); location.reload(); }
         function renderStats(s) { document.getElementById('stat-khatmas').innerText = s.khatmas; document.getElementById('stat-users').innerText = s.users; document.getElementById('stat-reads').innerText = s.reads; }
+        async function refreshStats() {
+            try { renderStats(await api('/api/dev/stats')); }
+            catch (error) { notice(error.message || 'Could not refresh statistics', true); }
+        }
 
-        function handleScroll() { if (isLoading || !hasMore) return; if ((window.innerHeight + window.scrollY) >= document.body.offsetHeight - 200) { currentPage++; fetchData(true); } }
-        function resetAndFetch() { currentPage = 1; hasMore = true; document.getElementById('khatma-table').innerHTML = ''; document.getElementById('end-marker').style.display = 'none'; fetchData(false); }
+        function handleScroll() { if (isLoading || !hasMore) return; if ((window.innerHeight + window.scrollY) >= document.body.offsetHeight - 200) { currentPage++; fetchData(); } }
+        function clearFilters() {
+            document.getElementById('search-input').value = '';
+            document.getElementById('filter-progress').value = '';
+            document.getElementById('filter-date').value = '';
+            document.getElementById('sort-khatmas').value = 'updated';
+            resetAndFetch();
+        }
+        function resetAndFetch() {
+            const rawProgress = document.getElementById('filter-progress').value;
+            const progress = Number(rawProgress);
+            if (rawProgress && (!Number.isInteger(progress) || progress < 0 || progress > 100)) {
+                notice('Minimum progress must be a whole number between 0 and 100.', true);
+                return;
+            }
+            listVersion++; currentPage = 1; hasMore = true; isLoading = false;
+            clearSelection();
+            document.getElementById('khatma-table').replaceChildren();
+            document.getElementById('end-marker').style.display = 'none';
+            fetchData();
+        }
 
-        async function fetchData(append = false) {
+        async function fetchData() {
             if (isLoading) return; isLoading = true; document.getElementById('loading-marker').style.display = 'block';
-            const url = `/api/dev/khatmas?page=${currentPage}&limit=${limit}&q=${encodeURIComponent(document.getElementById('search-input').value)}&min_progress=${document.getElementById('filter-progress').value || 0}&active_since=${document.getElementById('filter-date').value || ''}`;
+            const version = listVersion;
+            const params = new URLSearchParams({
+                page: currentPage, limit, q: document.getElementById('search-input').value,
+                min_progress: document.getElementById('filter-progress').value || 0,
+                active_since: document.getElementById('filter-date').value,
+                sort: document.getElementById('sort-khatmas').value
+            });
             try {
-                const res = await fetch(url, { headers: { 'X-Dev-Key': devKey } });
-                const data = await res.json();
+                const data = await api(`/api/dev/khatmas?${params}`);
+                if (version !== listVersion) return;
                 const tbody = document.getElementById('khatma-table');
                 if (data.khatmas.length < limit) { hasMore = false; document.getElementById('end-marker').style.display = 'block'; }
                 data.khatmas.forEach(k => {
                     const tr = document.createElement('tr');
                     const progress = Math.round((k.current_progress / 60) * 100);
-                    tr.innerHTML = `
-                        <td><input type="checkbox" class="select-check" onchange="toggleSelect('${k.id}', this)" ${selectedKhatmas.has(k.id) ? 'checked' : ''}></td>
-                        <td style="font-family:monospace; color:var(--primary); cursor:pointer;" onclick="window.open('/${k.id}', '_blank'); event.stopPropagation();">${k.id} ↗</td>
-                        <td onclick="openDetails('${k.id}')" style="cursor:pointer;"><strong>${k.name}</strong></td>
-                        <td style="text-align:center;">${k.user_count}</td>
-                        <td style="color:var(--text-muted); font-size:0.85rem;">${k.updated_at ? k.updated_at.split(' ')[0] : k.created_at.split(' ')[0]}</td>
-                        <td><div class="progress-bar"><div class="progress-fill" style="width:${progress}%"></div></div></td>
-                        <td><button class="btn-sm btn-danger" onclick="deleteKhatma('${k.id}', '${k.name.replace(/'/g, "\\'")}')">🗑️</button></td>
-                    `;
+                    const selectCell = tr.insertCell();
+                    const checkbox = document.createElement('input');
+                    checkbox.type = 'checkbox'; checkbox.className = 'select-check';
+                    checkbox.dataset.id = k.id; checkbox.checked = selectedKhatmas.has(k.id);
+                    checkbox.setAttribute('aria-label', `Select ${k.name}`);
+                    checkbox.onchange = () => toggleSelect(k.id, checkbox);
+                    selectCell.appendChild(checkbox);
+                    const idCell = tr.insertCell(), link = document.createElement('a');
+                    link.href = `/${encodeURIComponent(k.id)}`; link.target = '_blank'; link.rel = 'noopener noreferrer';
+                    link.textContent = `${k.id} ↗`; link.style.color = 'var(--primary)'; idCell.appendChild(link);
+                    const nameCell = tr.insertCell(), details = document.createElement('button');
+                    details.className = 'btn-sm'; details.textContent = k.name; details.onclick = () => openDetails(k.id);
+                    nameCell.appendChild(details);
+                    tr.insertCell().textContent = k.user_count;
+                    tr.insertCell().textContent = (k.updated_at || k.created_at || '').split(' ')[0];
+                    tr.insertCell().textContent = `${progress}%`;
+                    const deleteButton = document.createElement('button');
+                    deleteButton.className = 'btn-sm btn-danger'; deleteButton.textContent = 'Delete';
+                    deleteButton.onclick = () => deleteKhatma(k.id, k.name);
+                    tr.insertCell().appendChild(deleteButton);
                     tbody.appendChild(tr);
                 });
-            } catch (e) { }
-            isLoading = false; document.getElementById('loading-marker').style.display = 'none';
+                document.getElementById('select-all').checked = false;
+            } catch (error) {
+                if (version === listVersion) { if (currentPage > 1) currentPage--; notice(error.message || 'Could not load Khatmas', true); }
+            } finally {
+                if (version === listVersion) { isLoading = false; document.getElementById('loading-marker').style.display = 'none'; }
+            }
         }
 
         // --- Batch selection ---
@@ -538,7 +644,7 @@
         function toggleSelectAll() {
             const all = document.querySelectorAll('#khatma-table .select-check');
             const master = document.getElementById('select-all').checked;
-            all.forEach(c => { c.checked = master; if (master) selectedKhatmas.add(c.parentElement.parentElement.children[1].innerText); else selectedKhatmas.clear(); });
+            all.forEach(c => { c.checked = master; if (master) selectedKhatmas.add(c.dataset.id); else selectedKhatmas.delete(c.dataset.id); });
             updateBatchBar();
         }
         function updateBatchBar() {
@@ -548,21 +654,28 @@
         }
         function clearSelection() { selectedKhatmas.clear(); document.getElementById('select-all').checked = false; const all = document.querySelectorAll('.select-check'); all.forEach(c => c.checked = false); updateBatchBar(); }
         async function batchDelete() {
-            if (!confirm(`Delete ${selectedKhatmas.size} khatmas? This cannot be undone.`)) return;
-            await fetch('/api/dev/khatmas/bulk_delete', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey }, body: JSON.stringify({ ids: Array.from(selectedKhatmas) }) });
-            clearSelection(); resetAndFetch();
+            if (!selectedKhatmas.size || !confirm(`Permanently delete ${selectedKhatmas.size} Khatmas and their related data? This cannot be undone.`)) return;
+            await runAction(async () => {
+                try { await post('/api/dev/khatmas/bulk_delete', { ids: Array.from(selectedKhatmas) }); }
+                catch (error) { throw new Error(`${error.message}. Some Khatmas may already have been deleted; the list has been refreshed.`); }
+            }, 'Selected Khatmas deleted.');
+            resetAndFetch(); refreshStats();
         }
 
         // --- Details ---
         async function openDetails(kid) {
+            const version = ++detailsVersion;
+            let d;
+            try { d = await api(`/api/dev/khatma/details?khatma_id=${encodeURIComponent(kid)}`); }
+            catch (error) { notice(error.message || 'Could not load details', true); return; }
+            if (version !== detailsVersion) return;
             currentKhatmaId = kid;
-            const res = await fetch(`/api/dev/khatma/details?khatma_id=${kid}`, { headers: { 'X-Dev-Key': devKey } });
-            const d = await res.json();
             currentAdminUid = d.admin.uid; // Store to update admin PIN correcty
 
             document.getElementById('detail-title').innerText = `${d.info.name}`;
-            document.getElementById('edit-admin-pin').value = d.admin.pin;
-            document.getElementById('edit-intention').value = d.info.intention;
+            document.getElementById('open-admin-link').href = `/${encodeURIComponent(kid)}`;
+            document.getElementById('edit-admin-pin').value = d.admin.pin || '';
+            document.getElementById('edit-intention').value = d.info.intention || '';
             document.getElementById('edit-deadline').value = d.info.deadline ? d.info.deadline.split(' ')[0] : '';
             document.getElementById('edit-total-khatmas').value = d.info.total;
 
@@ -592,29 +705,76 @@
             d.users.forEach(u => {
                 const li = document.createElement('li');
                 li.style = "padding: 10px; border-bottom: 1px solid #334155; margin-bottom: 5px; background: rgba(0,0,0,0.2); border-radius: 4px;";
-                const activeBadges = u.active.map(h => `<span onclick="unassignHizb('${u.id}', ${h})" style="background:var(--warning); color:black; padding:2px 6px; border-radius:10px; font-size:0.75rem; cursor:pointer;" title="Click to Unassign">H${h} &times;</span>`).join(' ');
-
-                li.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                        <div>
-                            <span style="font-weight:600; color:white;">${u.name}</span> <span style="font-size:0.8rem; color:var(--text-muted);">(${u.completed.length} done)</span>
-                            <div style="margin-top:5px; display:flex; flex-wrap:wrap; gap:5px;">${activeBadges} <button onclick="startSelectionMode('${u.id}', '${u.name.replace(/'/g, "\\'")}')" style="background:#334155; border:none; color:white; border-radius:10px; padding:2px 8px; font-size:0.75rem; width:auto;">+ Assign</button></div>
-                        </div>
-                        <div style="display:flex; flex-direction:column; gap:5px; align-items:flex-end;">
-                             <div style="display:flex; gap:5px; align-items:center;">
-                                <input type="text" value="${u.pin}" id="pin-${u.id}" style="width:50px; padding:2px; font-size:0.8rem; text-align:center; margin:0;">
-                                <button onclick="updateUserPin('${u.id}')" class="btn-sm" style="padding:2px 5px; font-size:0.7rem; width:auto;">Save PIN</button>
-                             </div>
-                             <button class="btn-sm btn-danger" onclick="kickUser('${u.id}')" style="padding:2px 5px; font-size:0.7rem;">Kick User</button>
-                        </div>
-                    </div>
-                `;
+                const title = document.createElement('strong');
+                title.textContent = `${u.name} (${u.completed.length} done)`;
+                li.appendChild(title);
+                const actions = document.createElement('div');
+                actions.style = 'display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; align-items:center;';
+                u.active.forEach(h => {
+                    const button = document.createElement('button');
+                    button.className = 'btn-sm'; button.textContent = `Unassign H${h}`;
+                    button.onclick = () => unassignHizb(u.id, h); actions.appendChild(button);
+                });
+                const assign = document.createElement('button');
+                assign.className = 'btn-sm'; assign.textContent = '+ Assign';
+                assign.onclick = () => startSelectionMode(u.id, u.name); actions.appendChild(assign);
+                const pin = document.createElement('input');
+                pin.type = 'text'; pin.id = `pin-${u.id}`; pin.value = u.pin || '';
+                pin.setAttribute('aria-label', `PIN for ${u.name}`); pin.style = 'width:65px; margin:0;';
+                actions.appendChild(pin);
+                const savePin = document.createElement('button');
+                savePin.className = 'btn-sm'; savePin.textContent = 'Save PIN';
+                savePin.onclick = () => updateUserPin(u.id); actions.appendChild(savePin);
+                const remove = document.createElement('button');
+                remove.className = 'btn-sm btn-danger'; remove.textContent = 'Remove user';
+                remove.onclick = () => kickUser(u.id); actions.appendChild(remove);
+                li.appendChild(actions);
                 ul.appendChild(li);
             });
 
             const modal = document.getElementById('details-modal'); modal.classList.remove('hidden'); modal.style.display = 'flex';
+            loadHistory(kid);
         }
-        function closeModal() { document.getElementById('details-modal').style.display = 'none'; }
+        function closeModal() {
+            detailsVersion++; isSelectionMode = false; currentKhatmaId = null;
+            document.getElementById('selection-banner').classList.add('hidden');
+            document.getElementById('user-list').parentElement.style.opacity = '1';
+            document.getElementById('user-list').parentElement.style.pointerEvents = 'auto';
+            document.getElementById('details-modal').style.display = 'none';
+        }
+
+        async function loadHistory(kid) {
+            const rotation = document.getElementById('rotation-history');
+            const activity = document.getElementById('activity-history');
+            rotation.textContent = 'Loading…'; activity.replaceChildren();
+            try {
+                const data = await api(`/api/dev/khatma/history?khatma_id=${encodeURIComponent(kid)}`);
+                if (currentKhatmaId !== kid) return;
+                rotation.replaceChildren();
+                if (data.schedule.mode !== 'rotation') {
+                    rotation.textContent = 'This Khatma does not use rotation.';
+                } else if (!data.schedule.rounds.length) {
+                    rotation.textContent = 'No recorded rotation rounds.';
+                } else {
+                    data.schedule.rounds.forEach(round => {
+                        const row = document.createElement('div');
+                        const entries = round.entries.map(entry => `${entry.name}: ${entry.hizbs.join(', ') || 'none'} (completed: ${entry.completed.join(', ') || 'none'}; repeats: ${entry.repeats.join(', ') || 'none'})`).join(' | ');
+                        row.textContent = `Round ${round.round} (${round.closed ? 'closed' : 'active'}): ${entries || 'no assignments'}`;
+                        rotation.appendChild(row);
+                    });
+                }
+                if (!data.logs.length) {
+                    const item = document.createElement('li'); item.textContent = 'No activity recorded.'; activity.appendChild(item);
+                }
+                data.logs.forEach(log => {
+                    const item = document.createElement('li');
+                    item.textContent = [log.timestamp, log.user_name, log.action, log.hizb_number ? `H${log.hizb_number}` : '', log.details].filter(Boolean).join(' · ');
+                    activity.appendChild(item);
+                });
+            } catch (error) {
+                if (currentKhatmaId === kid) { rotation.textContent = 'Could not load history.'; notice(error.message || 'Could not load history', true); }
+            }
+        }
 
         async function saveSetting(type) {
             const actions = {
@@ -623,23 +783,14 @@
                 'total': { a: 'update_total', v: document.getElementById('edit-total-khatmas').value }
             };
             const c = actions[type];
-            await fetch('/api/admin/control', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey },
-                body: JSON.stringify({ action: c.a, hizb: c.v, khatma_id: currentKhatmaId })
-            });
-            alert("Saved");
+            await runAction(() => post('/api/admin/control', { action: c.a, hizb: c.v, khatma_id: currentKhatmaId }), 'Setting saved.');
         }
         async function saveAdminPin() {
-            await updateUserPin(currentAdminUid, document.getElementById('edit-admin-pin').value); alert("Admin PIN Updated");
+            await updateUserPin(currentAdminUid, document.getElementById('edit-admin-pin').value);
         }
         async function updateUserPin(uid, val) {
-            const pin = val || document.getElementById(`pin-${uid}`).value;
-            await fetch('/api/admin/control', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey },
-                body: JSON.stringify({ action: 'update_pin', uid: uid, pin: pin, khatma_id: currentKhatmaId })
-            });
+            const pin = val !== undefined ? val : document.getElementById(`pin-${uid}`).value;
+            await runAction(() => post('/api/admin/control', { action: 'update_pin', uid, pin, khatma_id: currentKhatmaId }), 'PIN updated.');
         }
 
         // --- Interactive Assignment ---
@@ -699,42 +850,36 @@
             if (selectionHizbs.size === 0) return alert("No hizbs selected");
 
             const hizbs = Array.from(selectionHizbs);
-            const res = await fetch('/api/admin/control', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey },
-                body: JSON.stringify({ action: 'assign_bulk', uid: selectionTargetUid, hizbs: hizbs, khatma_id: currentKhatmaId })
-            });
-
-            if (res.ok) {
+            if (await runAction(() => post('/api/admin/control', {
+                action: 'assign_bulk', uid: selectionTargetUid, hizbs, khatma_id: currentKhatmaId
+            }), 'Assignment saved.')) {
                 isSelectionMode = false;
                 document.getElementById('selection-banner').classList.add('hidden');
                 document.getElementById('user-list').parentElement.style.opacity = '1';
                 document.getElementById('user-list').parentElement.style.pointerEvents = 'auto';
-                openDetails(currentKhatmaId); // Refresh
-            } else {
-                alert("Failed to assign (Connection error?)");
+                openDetails(currentKhatmaId);
             }
         }
         async function unassignHizb(uid, h) {
             if (!confirm(`Unassign Hizb ${h}?`)) return;
-            const res = await fetch('/api/admin/control', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey },
-                body: JSON.stringify({ action: 'unassign', uid: uid, hizb: h, khatma_id: currentKhatmaId })
-            });
-            if (res.ok) openDetails(currentKhatmaId);
+            if (await runAction(() => post('/api/admin/control', { action: 'unassign', uid, hizb: h, khatma_id: currentKhatmaId }), 'Hizb unassigned.')) openDetails(currentKhatmaId);
         }
         async function kickUser(uid) {
-            if (!confirm("Kick user?")) return;
-            const res = await fetch('/api/dev/khatma/remove_user', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey }, body: JSON.stringify({ uid: uid, khatma_id: currentKhatmaId }) });
-            if (res.ok) openDetails(currentKhatmaId);
+            if (!confirm("Remove this user and their assignments and completed readings?")) return;
+            if (await runAction(() => post('/api/dev/khatma/remove_user', { uid, khatma_id: currentKhatmaId }), 'User removed.')) { openDetails(currentKhatmaId); refreshStats(); }
         }
         async function resetKhatma() {
             if (!confirm("⚠️ RESET this Khatma?\nThis will clear ALL current progress (unbook everyone).\nIt cannot be undone.")) return;
-            const res = await fetch('/api/dev/khatma/reset', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey }, body: JSON.stringify({ khatma_id: currentKhatmaId }) });
-            if (res.ok) { alert("Reset Successful"); openDetails(currentKhatmaId); resetAndFetch(); }
+            if (await runAction(() => post('/api/dev/khatma/reset', { khatma_id: currentKhatmaId }), 'Progress reset.')) {
+                openDetails(currentKhatmaId); resetAndFetch(); refreshStats();
+            }
         }
-        async function deleteKhatma(id, name) { if (confirm(`Delete ${name}?`)) { await fetch('/api/dev/khatma/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Dev-Key': devKey }, body: JSON.stringify({ khatma_id: id }) }); resetAndFetch(); } }
+        async function deleteKhatma(id, name) {
+            if (!confirm(`Permanently delete "${name}" and its related data? This cannot be undone.`)) return;
+            if (await runAction(() => post('/api/dev/khatma/delete', { khatma_id: id }), 'Khatma deleted.')) {
+                resetAndFetch(); refreshStats();
+            }
+        }
     </script>
 </body>
 

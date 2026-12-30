@@ -823,7 +823,7 @@ class DatabaseManager:
             conn.close()
 
     # --- Dev Tools ---
-    def get_all_khatmas(self, limit=20, offset=0, query="", min_progress=0, active_since=""):
+    def get_all_khatmas(self, limit=20, offset=0, query="", min_progress=0, active_since="", sort="updated"):
         conn = self.get_connection()
         try:
             # Join with completed count for progress
@@ -839,16 +839,28 @@ class DatabaseManager:
             if query:
                 sql += " AND (k.name LIKE ? OR k.id LIKE ?) "
                 params.extend([f"%{query}%", f"%{query}%"])
-            
-            sql += " ORDER BY k.updated_at DESC LIMIT ? OFFSET ?"
+            if min_progress:
+                sql += " AND (SELECT COUNT(DISTINCT ch.hizb_number) FROM completed_hizb ch WHERE ch.khatma_id = k.id) * 100 >= ? * 60"
+                params.append(min_progress)
+            updated = "CASE WHEN typeof(k.updated_at) IN ('integer', 'real') THEN datetime(k.updated_at, 'unixepoch', 'localtime') ELSE k.updated_at END"
+            if active_since:
+                sql += f" AND date({updated}) >= date(?)"
+                params.append(active_since)
+
+            order = {
+                "updated": f"{updated} DESC",
+                "created": "k.created_at DESC",
+                "name": "k.name COLLATE NOCASE ASC",
+                "progress": "current_completed DESC",
+                "users": "user_count DESC",
+            }.get(sort, f"{updated} DESC")
+            sql += f" ORDER BY {order}, k.id ASC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
             
             rows = conn.execute(sql, params).fetchall()
             
             results = []
             for r in rows:
-                progress = int((r[4] / 60) * 100)
-                
                 # Format timestamps for frontend (YYYY-MM-DD HH:MM:SS)
                 created_ts = r[2]
                 updated_ts = r[6]
@@ -858,11 +870,10 @@ class DatabaseManager:
                         updated_ts = datetime.datetime.fromtimestamp(updated_ts).strftime('%Y-%m-%d %H:%M:%S')
                 except: pass
                 
-                if progress >= min_progress:
-                     results.append({
-                        "id": r[0], "name": r[1], "created_at": str(created_ts), "total_khatmas": r[3], 
-                        "current_progress": r[4], "user_count": r[5], "updated_at": str(updated_ts)
-                    })
+                results.append({
+                    "id": r[0], "name": r[1], "created_at": str(created_ts), "total_khatmas": r[3],
+                    "current_progress": r[4], "user_count": r[5], "updated_at": str(updated_ts)
+                })
             
             return results
         finally:
@@ -889,6 +900,8 @@ class DatabaseManager:
             conn.execute("DELETE FROM intentions WHERE khatma_id = ?", (khatma_id,))
             conn.execute("DELETE FROM khatma_members WHERE khatma_id = ?", (khatma_id,))
             conn.execute("DELETE FROM khatma_rounds WHERE khatma_id = ?", (khatma_id,))
+            conn.execute("DELETE FROM rotation_plans WHERE khatma_id = ?", (khatma_id,))
+            conn.execute("DELETE FROM activity_log WHERE khatma_id = ?", (khatma_id,))
             conn.commit()
             return True
         finally:
@@ -2934,7 +2947,8 @@ def dev_khatmas():
     
     offset = (page - 1) * limit
     
-    khatmas = db.get_all_khatmas(limit=limit, offset=offset, query=query, min_progress=min_progress, active_since=active_since)
+    sort = request.args.get("sort", "updated")
+    khatmas = db.get_all_khatmas(limit=limit, offset=offset, query=query, min_progress=min_progress, active_since=active_since, sort=sort)
     return jsonify({
         "khatmas": khatmas,
         "page": page,
@@ -2951,6 +2965,16 @@ def dev_khatma_details():
     if not details: return jsonify({"error": "Not Found"}), 404
     
     return jsonify(details)
+
+@app.route("/api/dev/khatma/history")
+@require_dev_auth
+def dev_khatma_history():
+    kid = request.args.get("khatma_id")
+    if not kid:
+        return jsonify({"error": "Missing ID"}), 400
+    if not db.get_khatma(kid):
+        return jsonify({"error": "Not Found"}), 404
+    return jsonify({"logs": db.get_activity_logs(kid), "schedule": db.get_rotation_schedule(kid)})
 
 @app.route("/api/dev/khatma/remove_user", methods=["POST"])
 @require_dev_auth
